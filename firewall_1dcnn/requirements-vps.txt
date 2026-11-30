@@ -1,0 +1,10 @@
+# Lightweight Linux VPS Runtime Dependencies (Ubuntu 24.04+, 1GB RAM / 10GB Disk friendly)
+# PyTorch, Pandas, Matplotlib, PyArrow are NOT required on the VPS (ONNX CPU Runtime only).
+numpy
+onnxruntime
+scikit-learn
+joblib
+scapy
+fastapi
+uvicorn
+psutil

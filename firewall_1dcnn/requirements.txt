@@ -1,0 +1,17 @@
+torch==2.6.0
+numpy
+pandas
+pyarrow
+scikit-learn
+scipy
+joblib
+matplotlib
+seaborn
+tqdm
+huggingface_hub
+onnx
+onnxruntime
+fastapi
+uvicorn
+scapy
+psutil

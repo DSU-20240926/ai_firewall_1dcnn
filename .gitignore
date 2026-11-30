@@ -1,0 +1,15 @@
+.env
+
+__pycache__/
+음성녹음/
+hwp/
+
+# 대용량 가상환경·포터블 파이썬·데이터·로컬 DB (필수 제외)
+firewall_1dcnn/.venv/
+firewall_1dcnn/Python313/
+firewall_1dcnn/data/raw/
+firewall_1dcnn/data/processed/*
+!firewall_1dcnn/data/processed/selected_features.json
+firewall_1dcnn/artifacts/firewall_events.db
+firewall_1dcnn/artifacts/firewall_events.db-wal
+firewall_1dcnn/artifacts/firewall_events.db-shm

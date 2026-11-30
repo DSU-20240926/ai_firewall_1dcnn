@@ -1,0 +1,159 @@
+"""
+Automated verification tests for ONNX/PyTorch models, flow extraction,
+firewall policies, CIDR whitelist, TTL expiry, cross-process DB unblock sync, and cleanup.
+Runs cleanly on both Windows (full) and Linux VPS (ONNX-only, without PyTorch).
+"""
+
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import config
+from src.daemon import InferenceEngine
+from src.database import FirewallDatabase
+from src.firewall_controller import FirewallController
+from src.flow_extractor import FlowTable
+
+
+def test_models_pytorch():
+    try:
+        import torch
+        from src.model import BaselineMLP, Traffic1DCNN
+    except ImportError:
+        print("[SKIP] PyTorch not installed (VPS ONNX-only mode)")
+        return
+
+    x = torch.randn(8, 1, config.TARGET_NUM_FEATURES)
+    cnn = Traffic1DCNN(config.TARGET_NUM_FEATURES, config.NUM_CLASSES)
+    mlp = BaselineMLP(config.TARGET_NUM_FEATURES, config.NUM_CLASSES)
+    assert cnn(x).shape == (8, config.NUM_CLASSES)
+    assert mlp(x).shape == (8, config.NUM_CLASSES)
+    print("[PASS] PyTorch model forward shapes (8, 1, 52) -> (8, 7)")
+
+
+def test_onnx_inference_engine():
+    engine = InferenceEngine(backend="onnx")
+    assert engine.backend == "onnx"
+    assert len(engine.selected_features) == config.TARGET_NUM_FEATURES
+    dummy = np.zeros(config.TARGET_NUM_FEATURES, dtype=np.float32)
+    pred_cls, conf, inf_ms = engine.predict_single(dummy, already_scaled=False)
+    assert pred_cls in config.CLASS_NAMES
+    assert 0.0 <= conf <= 1.0
+    assert inf_ms >= 0.0
+    print(f"[PASS] ONNX InferenceEngine (PyTorch-free): pred={pred_cls}, conf={conf:.4f}, {inf_ms:.3f}ms")
+
+
+def test_flow_extractor():
+    from scapy.layers.inet import IP, TCP
+    from scapy.packet import Padding
+
+    sample_feats = [
+        "Destination Port", "Flow Duration", "Total Fwd Packets", "Total Backward Packets",
+        "Fwd Packet Length Mean", "Flow Packets/s", "SYN Flag Count", "ACK Flag Count",
+    ]
+    ft = FlowTable(selected_features=sample_feats, max_pkts_per_flush=3, max_active_flows=2)
+    p1 = IP(src="198.51.100.20", dst="10.0.0.5", len=40) / TCP(sport=54321, dport=80, flags="S", dataofs=5) / Padding(b"\x00" * 6)
+    p2 = IP(src="10.0.0.5", dst="198.51.100.20", len=40) / TCP(sport=80, dport=54321, flags="SA", dataofs=5)
+    p3 = IP(src="198.51.100.20", dst="10.0.0.5", len=40) / TCP(sport=54321, dport=80, flags="FA", dataofs=5)
+    p1.time, p2.time, p3.time = 1000.0, 1000.01, 1000.02
+
+    assert ft.ingest_scapy_packet(p1) is None
+    assert ft.ingest_scapy_packet(p2) is None
+    res = ft.ingest_scapy_packet(p3)
+    assert res is not None
+    state, vec = res
+    assert vec.shape == (len(sample_feats),)
+    assert state.dst_port == 80
+    assert state.total_packets == 3
+    # Verify Ethernet Padding did NOT corrupt TCP payload length (pure SYN/FA has 0 payload bytes)
+    assert vec[4] == 0.0, f"Expected 0.0 payload bytes despite Ethernet Padding, got {vec[4]}"
+    assert vec[6] >= 2.0
+
+    # Verify 1-packet zero-duration flow does NOT produce artificial 1,000,000 pps spike
+    p_single = IP(src="198.51.100.30", dst="10.0.0.5", len=40) / TCP(sport=44444, dport=443, flags="S", dataofs=5)
+    p_single.time = 2000.0
+    assert ft.ingest_scapy_packet(p_single) is None
+    flushed = ft.flush_expired(now=2005.0)
+    assert len(flushed) == 1
+    st_single, vec_single = flushed[0]
+    assert st_single.total_packets == 1
+    assert vec_single[5] == 0.0, f"Expected 0.0 pps for single-packet zero-duration flow, got {vec_single[5]}"
+
+    # Verify max_active_flows eviction cap (prevents OOM on 1GB RAM VPS)
+    for port in (1001, 1002, 1003):
+        pkt = IP(src="198.51.100.40", dst="10.0.0.5", len=40) / TCP(sport=port, dport=80, flags="S", dataofs=5)
+        pkt.time = 3000.0 + port
+        ft.ingest_scapy_packet(pkt)
+    assert len(ft.flows) <= 2
+    print("[PASS] Bidirectional Scapy FlowTable (Padding fix, 1-pkt rate fix, OOM cap, thread-safe flush)")
+
+
+def test_firewall_policies_and_vps_safeguards():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db = FirewallDatabase(Path(tmpdir) / "test.db")
+        fw = FirewallController(
+            db,
+            dry_run=True,
+            whitelist={"172.16.0.0/12", "198.51.100.250"},
+            portscan_ttl_override=2,
+            confidence_threshold=0.80,
+        )
+        try:
+            # Whitelist (single IP, loopback, CIDR Docker range)
+            assert fw.apply_policy("127.0.0.1", "DDoS", 0.99)["action"] == "WHITELISTED"
+            assert fw.apply_policy("172.17.0.5", "DDoS", 0.99)["action"] == "WHITELISTED"
+            assert fw.apply_policy("198.51.100.250", "DoS", 0.99)["action"] == "WHITELISTED"
+            # Injection safety
+            assert fw.apply_policy("1.2.3.4; rm -rf /", "DDoS", 0.99)["action"] == "INVALID_IP"
+            # Custom confidence threshold (0.80 instead of hardcoded 0.85)
+            assert fw.apply_policy("203.0.113.5", "DDoS", 0.72)["action"] == "MONITOR_LOW_CONF"
+            r_custom = fw.apply_policy("203.0.113.6", "DDoS", 0.82)
+            assert r_custom["blocked"] and r_custom["action"] == "PERM_DROP"
+
+            # Permanent block + cross-process manual unblock resync test
+            r_perm = fw.apply_policy("203.0.113.10", "DDoS", 0.97)
+            assert r_perm["blocked"] and r_perm["action"] == "PERM_DROP"
+            assert "iptables -I INPUT -s 203.0.113.10 -j DROP" in r_perm["cmd"]
+            # Simulate dashboard process unblocking the IP directly in SQLite
+            db.mark_unblocked("203.0.113.10", reason="ADMIN_MANUAL_UNBLOCK")
+            # Next attack must re-block (not return stale already_blocked=True!)
+            r_reblock = fw.apply_policy("203.0.113.10", "DDoS", 0.98)
+            assert r_reblock["blocked"] and not r_reblock["already_blocked"]
+
+            # PortScan TTL auto-unblock
+            r_tmp = fw.apply_policy("198.51.100.77", "PortScan", 0.95)
+            assert r_tmp["blocked"] and r_tmp["action"] == "TEMP_DROP"
+            assert "198.51.100.77" in {b["ip"] for b in db.get_blocked_ips(active_only=True)}
+
+            time.sleep(3.2)
+            active_after = {b["ip"] for b in db.get_blocked_ips(active_only=True)}
+            assert "198.51.100.77" not in active_after
+            assert "203.0.113.10" in active_after
+
+            # Cleanup on shutdown removes all managed rules
+            fw.shutdown(cleanup_rules=True)
+            assert len(db.get_blocked_ips(active_only=True)) == 0
+        finally:
+            fw.shutdown()
+
+        # Verify safety max_ttl_override converts PERM_DROP -> TEMP_DROP
+        fw_safe = FirewallController(db, dry_run=True, max_ttl_override=2)
+        try:
+            r_cap = fw_safe.apply_policy("203.0.113.99", "DDoS", 0.99)
+            assert r_cap["blocked"] and r_cap["action"] == "TEMP_DROP" and r_cap["ttl_seconds"] == 2
+        finally:
+            fw_safe.shutdown(cleanup_rules=True)
+
+        print("[PASS] Firewall policies, CIDR whitelist, custom threshold, DB resync, TTL & cleanup")
+
+
+if __name__ == "__main__":
+    test_models_pytorch()
+    test_onnx_inference_engine()
+    test_flow_extractor()
+    test_firewall_policies_and_vps_safeguards()
+    print("\nALL UNIT TESTS PASSED!")
