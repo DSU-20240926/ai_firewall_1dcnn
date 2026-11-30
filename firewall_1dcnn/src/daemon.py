@@ -411,11 +411,18 @@ class IPSDaemon:
         self._dash_thread: threading.Thread | None = None
         AnalysisLogger._chown_to_project_owner(config.DB_PATH)
 
-    def start_embedded_dashboard(self, host: str = "127.0.0.1", port: int = 8000) -> None:
+    def start_embedded_dashboard(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8000,
+        username: str = "admin",
+        password: str = "",
+    ) -> None:
         import uvicorn
         from src import dashboard as dash_mod
 
         dash_mod.bind_runtime(self.db, self.firewall)
+        dash_mod.configure_auth(username=username, password=password)
         uv_cfg = uvicorn.Config(
             dash_mod.app,
             host=host,
@@ -428,7 +435,14 @@ class IPSDaemon:
         self._dash_server = server
         self._dash_thread = threading.Thread(target=server.run, daemon=True)
         self._dash_thread.start()
-        print(f"[IPS Web] Embedded SOC Dashboard running at http://{host}:{port} (shared live firewall state)", flush=True)
+        if password:
+            auth_desc = f"ENABLED (user='{username}')" if username else "ENABLED (password-only)"
+        else:
+            auth_desc = "DISABLED (localhost-only; set dashboard_password if exposed via Nginx!)"
+        print(
+            f"[IPS Web] Embedded SOC Dashboard running at http://{host}:{port} | Auth: {auth_desc}",
+            flush=True,
+        )
 
     def stop_embedded_dashboard(self) -> None:
         if self._dash_server is not None:
@@ -850,6 +864,8 @@ def main():
     parser.add_argument("--with-dashboard", action="store_true", help="Also run embedded SOC Web Dashboard in the same process")
     parser.add_argument("--dashboard-host", type=str, default="127.0.0.1", help="Embedded dashboard bind host (default: 127.0.0.1)")
     parser.add_argument("--dashboard-port", type=int, default=8000, help="Embedded dashboard bind port (default: 8000)")
+    parser.add_argument("--dashboard-user", type=str, default="admin", help="Dashboard login username (set empty string '' for password-only login)")
+    parser.add_argument("--dashboard-password", type=str, default="", help="Dashboard login password (empty = auth disabled)")
     parser.add_argument("--verbose", action="store_true", help="Print every inspected flow (including BENIGN)")
 
     if pre_args.config:
@@ -876,7 +892,12 @@ def main():
     )
     try:
         if args.with_dashboard:
-            daemon.start_embedded_dashboard(host=args.dashboard_host, port=args.dashboard_port)
+            daemon.start_embedded_dashboard(
+                host=args.dashboard_host,
+                port=args.dashboard_port,
+                username=args.dashboard_user,
+                password=args.dashboard_password,
+            )
         if args.mode == "replay":
             daemon.run_replay_benchmark(num_flows=args.flows, reset_db=True, delay_sec=args.delay)
         else:

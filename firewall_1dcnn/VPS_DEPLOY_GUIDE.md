@@ -35,6 +35,7 @@ vim ips_config.json
 * `"ignore_ports"`: `["udp:51820"]` (WireGuard 커널 BPF 제외 → CPU 부하·오탐 0%)
 * `"live_iptables"`: `true` (실제 `iptables` 차단)
 * `"with_dashboard"`: `true` (방화벽과 웹 대시보드 `127.0.0.1:8000`을 **한 프로세스로 동시 실행**)
+* `"dashboard_user"` / `"dashboard_password"`: Nginx HTTPS 외부 도메인 연동 시 **반드시 비밀번호 설정!** (`"dashboard_user": ""`로 비워두면 **비밀번호만 묻는 모드**, `"admin"` 등으로 넣으면 **ID+PW 모드**)
 * `"record_benign"`: `true` (실서버 정상 52-피처 벡터를 최대 30,000건까지 자동 수집 → 추후 Exp3 미세조정용)
 * `"max_ttl"`: 테스트/관찰 기간에는 `120`(2분 자동 해제) 또는 `300`, 완전 실전 운영 시 `null`
 

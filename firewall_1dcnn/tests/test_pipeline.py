@@ -214,6 +214,7 @@ def test_analysis_logger():
 
 
 def test_dashboard_runtime_binding():
+    import base64
     from src import dashboard as dash_mod
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -221,13 +222,47 @@ def test_dashboard_runtime_binding():
         fw = FirewallController(db, dry_run=True, confidence_threshold=0.88)
         try:
             dash_mod.bind_runtime(db, fw)
+            dash_mod.configure_auth("admin", "")
             data = dash_mod.api_summary()
             assert data["live_iptables"] is False
+            assert data["auth_enabled"] is False
             assert abs(data["threshold"] - 0.88) < 1e-6
             assert "1D-CNN" in dash_mod.index()
+
+            # ID + Password auth mode
+            dash_mod.configure_auth("admin", "s3cr3t!")
+            assert dash_mod.is_auth_enabled() is True
+            assert dash_mod.api_summary()["auth_enabled"] is True
+            login_html = dash_mod._render_login_html()
+            assert 'id="username"' in login_html and 'id="password"' in login_html
+
+            tok = dash_mod._create_session_token("admin")
+            assert dash_mod._verify_session_token(tok) is True
+            assert dash_mod._verify_session_token(tok[:-2] + "XX") is False
+
+            good_basic = "Basic " + base64.b64encode(b"admin:s3cr3t!").decode("ascii")
+            bad_basic = "Basic " + base64.b64encode(b"admin:wrong").decode("ascii")
+            assert dash_mod._verify_basic_header(good_basic) is True
+            assert dash_mod._verify_basic_header(bad_basic) is False
+
+            # Password-only mode (empty username)
+            dash_mod.configure_auth("", "onlypw")
+            pw_only_html = dash_mod._render_login_html()
+            assert 'id="username"' not in pw_only_html and 'id="password"' in pw_only_html
+            assert dash_mod._verify_basic_header("Basic " + base64.b64encode(b":onlypw").decode("ascii")) is True
+
+            # Brute-force rate limiter (8 fails -> locked)
+            test_ip = "198.51.100.200"
+            dash_mod._clear_auth_fails(test_ip)
+            for _ in range(8):
+                dash_mod._record_auth_fail(test_ip)
+            assert dash_mod._check_rate_limited(test_ip) is True
+            dash_mod._clear_auth_fails(test_ip)
+            assert dash_mod._check_rate_limited(test_ip) is False
         finally:
+            dash_mod.configure_auth("admin", "")
             fw.shutdown()
-    print("[PASS] Embedded Dashboard bind_runtime (shared live DB & FirewallController)")
+    print("[PASS] Embedded Dashboard bind_runtime, HMAC auth (ID+PW & PW-only), and rate limiting")
 
 
 def test_firewall_policies_and_vps_safeguards():
