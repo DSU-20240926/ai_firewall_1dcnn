@@ -3,9 +3,12 @@ Real-Time Abnormal Traffic Detection & Auto-Blocking IPS Daemon.
 Supports:
   - `--mode replay`: Replays held-out CIC-IDS2017 Test Set flows through ONNX/PyTorch 1D-CNN,
                      triggers differential iptables policy, logs to SQLite, measures ms latency.
-  - `--mode live`:   Sniffs live packets via Scapy + libpcap/Npcap with periodic flow expiry,
-                     Linux VPS auto-safeguards (auto WAN iface, local/SSH/DNS/gateway whitelist),
-                     inbound-only filtering, and optional live `iptables` enforcement.
+  - `--mode live`:   Hybrid real-time IPS combining:
+                       (1) 52-feature 1D-CNN ONNX engine (single-flow deep inspection)
+                       (2) Cross-Flow Behavioral Correlator (PortScan, SYN DoS, SSH/FTP BruteForce)
+                     with Linux VPS auto-safeguards (auto WAN iface, local/SSH/DNS/gateway/Docker
+                     whitelist, kernel BPF `--ignore-ports` e.g. WireGuard `udp:51820`, and
+                     `--config ips_config.json` one-line deployment).
 """
 
 import argparse
@@ -28,9 +31,27 @@ import onnxruntime as ort
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config
+from src.behavior_analyzer import CrossFlowAnalyzer, build_bpf_filter
 from src.database import FirewallDatabase
 from src.firewall_controller import FirewallController
 from src.flow_extractor import BiFlowState, FlowTable
+
+
+def _proto_label(proto: int) -> str:
+    return {6: "TCP", 17: "UDP", 1: "ICMP"}.get(int(proto), str(proto))
+
+
+def _normalize_str_list(val) -> list[str]:
+    if not val:
+        return []
+    if isinstance(val, (list, tuple, set)):
+        out = []
+        for item in val:
+            s = str(item).strip()
+            if s:
+                out.append(s)
+        return out
+    return [item.strip() for item in str(val).split(",") if item.strip()]
 
 
 def detect_default_linux_iface() -> str | None:
@@ -295,6 +316,30 @@ class IPSDaemon:
             "total_latency_ms": round(total_ms, 4),
         }
 
+    def trigger_hybrid_alert(self, event: dict) -> dict:
+        t_start = time.perf_counter()
+        pred_cls = event["predicted_class"]
+        conf = float(event["confidence"])
+        src_ip = event["src_ip"]
+        dst_ip = event["dst_ip"]
+        dst_port = int(event["dst_port"])
+        protocol = event.get("protocol", "TCP")
+
+        fw_res = self.firewall.apply_policy(src_ip, pred_cls, conf)
+        total_ms = (time.perf_counter() - t_start) * 1000.0
+        self.db.log_event(
+            src_ip=src_ip, dst_ip=dst_ip, dst_port=dst_port, protocol=protocol,
+            predicted_class=pred_cls, confidence=conf, action=fw_res["action"],
+            severity=fw_res["severity"], inference_ms=0.02, total_latency_ms=total_ms,
+        )
+        return {
+            "src_ip": src_ip, "dst_ip": dst_ip, "dst_port": dst_port,
+            "predicted_class": pred_cls, "confidence": round(conf, 4),
+            "action": fw_res["action"], "severity": fw_res["severity"],
+            "cmd": fw_res.get("cmd", ""), "reason": event.get("reason", ""),
+            "total_latency_ms": round(total_ms, 4),
+        }
+
     def run_replay_benchmark(self, num_flows: int = 400, reset_db: bool = True, delay_sec: float = 0.0) -> dict:
         if reset_db:
             self.db.clear_all()
@@ -412,6 +457,11 @@ class IPSDaemon:
         inbound_only: bool = True,
         whitelist_docker: bool = True,
         whitelist_private: bool = False,
+        ignore_ports: list[str] | None = None,
+        hybrid_enabled: bool = True,
+        portscan_ports: int = 15,
+        dos_syns: int = 120,
+        bruteforce_syns: int = 12,
         verbose: bool = False,
     ) -> None:
         from scapy.all import sniff
@@ -419,6 +469,9 @@ class IPSDaemon:
         # Auto-detect Linux default WAN iface to avoid sniffing docker0/lo duplicates
         if iface is None and platform.system().lower() == "linux":
             iface = detect_default_linux_iface()
+
+        # Build validated kernel BPF filter (TCP/UDP only — eliminates ICMP false positives + ignores WireGuard ports)
+        bpf_filter = build_bpf_filter(ignore_ports, base="tcp or udp")
 
         # Auto-protect VPS local IPs, active SSH admins, default gateway, DNS, and Docker bridge range
         local_ips = detect_local_ips()
@@ -431,11 +484,23 @@ class IPSDaemon:
             auto_wl.update({"10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12"})
         self.firewall.add_whitelist(auto_wl)
 
+        behavior = (
+            CrossFlowAnalyzer(
+                portscan_port_threshold=portscan_ports,
+                dos_syn_threshold=dos_syns,
+                bruteforce_syn_threshold=bruteforce_syns,
+            )
+            if hybrid_enabled
+            else None
+        )
+
         mode_str = "DRY-RUN MONITOR (NO KERNEL BLOCK)" if self.firewall.dry_run else "LIVE LINUX IPTABLES ENFORCEMENT"
+        engine_str = f"HYBRID (1D-CNN ONNX + Cross-Flow PS>={portscan_ports}/5s, DoS>={dos_syns}/5s, BF>={bruteforce_syns}/15s)" if hybrid_enabled else f"1D-CNN ONLY ({self.engine.backend})"
         print("=" * 78)
         print(f"[IPS Live] Mode: {mode_str}")
-        print(f"[IPS Live] Interface: {iface or 'scapy-default'} | Backend: {self.engine.backend} | Threshold: {self.threshold:.2f}")
-        print(f"[IPS Live] Flow Timeout: {flow_timeout}s | Min Packets: {min_packets} | Inbound-Only: {inbound_only}")
+        print(f"[IPS Live] Engine: {engine_str}")
+        print(f"[IPS Live] Interface: {iface or 'scapy-default'} | BPF: {bpf_filter}")
+        print(f"[IPS Live] Threshold: {self.threshold:.2f} | Flow Timeout: {flow_timeout}s | Min Packets: {min_packets} | Inbound-Only: {inbound_only}")
         if self.firewall.max_ttl_override:
             print(f"[IPS Live] Safety Cap: ALL blocks capped to TTL <= {self.firewall.max_ttl_override}s")
         if self.firewall.use_docker_user:
@@ -447,24 +512,36 @@ class IPSDaemon:
         flow_table = FlowTable(self.engine.selected_features, flow_timeout_sec=flow_timeout)
         stop_event = threading.Event()
         start_ts = time.time()
+        stats = {
+            "packets": 0,
+            "flows_inspected": 0,
+            "ai_alerts": 0,
+            "hybrid_alerts": 0,
+            "outbound_skipped": 0,
+            "min_pkt_skipped": 0,
+        }
 
         def process_completed_flow(st: BiFlowState, vec: np.ndarray) -> None:
             if st.total_packets < min_packets:
+                stats["min_pkt_skipped"] += 1
                 return
             if inbound_only and st.src_ip in local_ips:
+                stats["outbound_skipped"] += 1
                 return
-            proto_name = "TCP" if st.protocol == 6 else ("UDP" if st.protocol == 17 else str(st.protocol))
+            stats["flows_inspected"] += 1
+            proto_name = _proto_label(st.protocol)
             res = self.inspect_flow(vec, st.src_ip, st.dst_ip, st.dst_port, protocol=proto_name)
             if res["action"] in ("TEMP_DROP", "PERM_DROP", "WHITELISTED"):
+                stats["ai_alerts"] += 1
                 print(
-                    f"  [ALERT] {res['predicted_class']} ({res['confidence']*100:.1f}%) "
+                    f"  [ALERT][1D-CNN] {res['predicted_class']} ({res['confidence']*100:.1f}%) "
                     f"{res['src_ip']} -> {res['dst_ip']}:{res['dst_port']} ({proto_name}, pkts={st.total_packets}) "
                     f"| {res['action']} | {res['cmd']} ({res['total_latency_ms']:.2f}ms)",
                     flush=True,
                 )
             elif verbose:
                 print(
-                    f"  [FLOW]  {res['predicted_class']} ({res['confidence']*100:.1f}%) "
+                    f"  [FLOW]          {res['predicted_class']} ({res['confidence']*100:.1f}%) "
                     f"{res['src_ip']} -> {res['dst_ip']}:{res['dst_port']} ({proto_name}, pkts={st.total_packets}) "
                     f"| {res['action']} ({res['total_latency_ms']:.2f}ms)",
                     flush=True,
@@ -490,6 +567,19 @@ class IPSDaemon:
             prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
 
         def handle_packet(pkt):
+            stats["packets"] += 1
+            if behavior is not None:
+                h_evt = behavior.inspect_scapy_packet(pkt, local_ips)
+                if h_evt is not None:
+                    h_res = self.trigger_hybrid_alert(h_evt)
+                    stats["hybrid_alerts"] += 1
+                    print(
+                        f"  [ALERT][HYBRID] {h_res['predicted_class']} ({h_res['confidence']*100:.1f}%, {h_res['reason']}) "
+                        f"{h_res['src_ip']} -> {h_res['dst_ip']}:{h_res['dst_port']} (TCP) "
+                        f"| {h_res['action']} | {h_res['cmd']} ({h_res['total_latency_ms']:.2f}ms)",
+                        flush=True,
+                    )
+
             ready = flow_table.ingest_scapy_packet(pkt)
             if ready:
                 process_completed_flow(*ready)
@@ -497,7 +587,7 @@ class IPSDaemon:
         try:
             sniff(
                 iface=iface,
-                filter="ip",
+                filter=bpf_filter,
                 prn=handle_packet,
                 store=False,
                 promisc=False,
@@ -513,11 +603,33 @@ class IPSDaemon:
                 signal.signal(signal.SIGTERM, prev_sigterm)
             for st, vec in flow_table.flush_expired(now=time.time() + flow_timeout + 10.0):
                 process_completed_flow(st, vec)
-            print(f"[IPS Live] Stopped after {time.time() - start_ts:.1f}s.", flush=True)
+            print(
+                f"[IPS Live] Stopped after {time.time() - start_ts:.1f}s | "
+                f"Packets: {stats['packets']:,} | Flows: {stats['flows_inspected']:,} | "
+                f"Alerts (1D-CNN={stats['ai_alerts']}, Hybrid={stats['hybrid_alerts']}) | "
+                f"Skipped (out={stats['outbound_skipped']}, <min_pkts={stats['min_pkt_skipped']})",
+                flush=True,
+            )
+
+
+def _load_json_config(config_path: str) -> dict:
+    p = Path(config_path)
+    if not p.exists():
+        raise FileNotFoundError(f"Config file not found: {p}")
+    data = json.loads(p.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("Config file must contain a JSON object.")
+    return data
 
 
 def main():
-    parser = argparse.ArgumentParser(description="1D-CNN Real-Time IPS Firewall Daemon")
+    # Pass 1: check if --config was provided so JSON values act as defaults (CLI flags still override!)
+    pre_parser = argparse.ArgumentParser(add_help=False)
+    pre_parser.add_argument("--config", type=str, default=None)
+    pre_args, _ = pre_parser.parse_known_args()
+
+    parser = argparse.ArgumentParser(description="1D-CNN Hybrid Real-Time IPS Firewall Daemon")
+    parser.add_argument("--config", type=str, default=None, help="JSON config file path (e.g. ips_config.json)")
     parser.add_argument("--mode", choices=["replay", "live"], default="replay")
     parser.add_argument("--backend", choices=["onnx", "pytorch"], default="onnx")
     parser.add_argument("--flows", type=int, default=400, help="Replay flow count")
@@ -526,8 +638,9 @@ def main():
     parser.add_argument("--duration", type=int, default=0, help="Live sniffing duration in sec (0 = run until Ctrl+C)")
     parser.add_argument("--threshold", type=float, default=config.CONFIDENCE_THRESHOLD, help="Softmax confidence threshold (default: 0.85)")
     parser.add_argument("--flow-timeout", type=float, default=3.0, help="Idle flow expiry timeout in sec")
-    parser.add_argument("--min-packets", type=int, default=2, help="Minimum packets per flow before inspection")
-    parser.add_argument("--whitelist", type=str, default="", help="Comma-separated IPs or CIDRs to never block")
+    parser.add_argument("--min-packets", type=int, default=2, help="Minimum packets per flow before 1D-CNN inspection")
+    parser.add_argument("--whitelist", default="", help="Comma-separated IPs or CIDRs to never block")
+    parser.add_argument("--ignore-ports", default="", help="Kernel BPF port exclusions (e.g. udp:51820,tcp:5201)")
     parser.add_argument("--whitelist-private", action="store_true", help="Also whitelist RFC1918 private ranges (10/8, 172.16/12, 192.168/16)")
     parser.add_argument("--no-whitelist-docker", action="store_true", help="Do not auto-whitelist Docker 172.16.0.0/12 range")
     parser.add_argument("--inspect-outbound", action="store_true", help="Inspect outbound flows initiated by this host too")
@@ -536,10 +649,23 @@ def main():
     parser.add_argument("--live-iptables", action="store_true", help="Enable REAL Linux iptables blocking (requires root)")
     parser.add_argument("--docker-user", action="store_true", help="Mirror iptables rules into Docker DOCKER-USER chain if present")
     parser.add_argument("--cleanup-on-exit", action="store_true", help="Remove all iptables rules added by this session on exit")
+    parser.add_argument("--no-hybrid", action="store_true", help="Disable Cross-Flow behavioral layer (1D-CNN only)")
+    parser.add_argument("--portscan-ports", type=int, default=15, help="Hybrid PortScan threshold: distinct ports in 5s")
+    parser.add_argument("--dos-syns", type=int, default=120, help="Hybrid DoS threshold: SYN packets to same port in 5s")
+    parser.add_argument("--bruteforce-syns", type=int, default=12, help="Hybrid BruteForce threshold: SYN packets to SSH/FTP in 15s")
     parser.add_argument("--verbose", action="store_true", help="Print every inspected flow (including BENIGN)")
+
+    if pre_args.config:
+        cfg_data = _load_json_config(pre_args.config)
+        valid_keys = {a.dest for a in parser._actions}
+        filtered = {k: v for k, v in cfg_data.items() if k in valid_keys}
+        parser.set_defaults(**filtered)
+
     args = parser.parse_args()
 
-    extra_wl = [item.strip() for item in args.whitelist.split(",") if item.strip()]
+    extra_wl = _normalize_str_list(args.whitelist)
+    ignore_ports = _normalize_str_list(args.ignore_ports)
+
     daemon = IPSDaemon(
         backend=args.backend,
         dry_run=(not args.live_iptables),
@@ -561,6 +687,11 @@ def main():
                 inbound_only=(not args.inspect_outbound),
                 whitelist_docker=(not args.no_whitelist_docker),
                 whitelist_private=args.whitelist_private,
+                ignore_ports=ignore_ports,
+                hybrid_enabled=(not args.no_hybrid),
+                portscan_ports=args.portscan_ports,
+                dos_syns=args.dos_syns,
+                bruteforce_syns=args.bruteforce_syns,
                 verbose=args.verbose,
             )
     finally:

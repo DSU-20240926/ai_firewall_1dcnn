@@ -1,6 +1,7 @@
 """
-Automated verification tests for ONNX/PyTorch models, flow extraction,
-firewall policies, CIDR whitelist, TTL expiry, cross-process DB unblock sync, and cleanup.
+Automated verification tests for ONNX/PyTorch models, CICFlowMeter feature parity,
+Cross-Flow hybrid analyzer, safe BPF builder, firewall policies, CIDR whitelist,
+TTL expiry, cross-process DB unblock sync, and cleanup.
 Runs cleanly on both Windows (full) and Linux VPS (ONNX-only, without PyTorch).
 """
 
@@ -13,6 +14,7 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config
+from src.behavior_analyzer import CrossFlowAnalyzer, build_bpf_filter
 from src.daemon import InferenceEngine
 from src.database import FirewallDatabase
 from src.firewall_controller import FirewallController
@@ -48,17 +50,18 @@ def test_onnx_inference_engine():
 
 
 def test_flow_extractor():
-    from scapy.layers.inet import IP, TCP
+    from scapy.layers.inet import IP, TCP, UDP
     from scapy.packet import Padding
 
     sample_feats = [
         "Destination Port", "Flow Duration", "Total Fwd Packets", "Total Backward Packets",
         "Fwd Packet Length Mean", "Flow Packets/s", "SYN Flag Count", "ACK Flag Count",
+        "Init_Win_bytes_forward", "Init_Win_bytes_backward",
     ]
     ft = FlowTable(selected_features=sample_feats, max_pkts_per_flush=3, max_active_flows=2)
-    p1 = IP(src="198.51.100.20", dst="10.0.0.5", len=40) / TCP(sport=54321, dport=80, flags="S", dataofs=5) / Padding(b"\x00" * 6)
-    p2 = IP(src="10.0.0.5", dst="198.51.100.20", len=40) / TCP(sport=80, dport=54321, flags="SA", dataofs=5)
-    p3 = IP(src="198.51.100.20", dst="10.0.0.5", len=40) / TCP(sport=54321, dport=80, flags="FA", dataofs=5)
+    p1 = IP(src="198.51.100.20", dst="10.0.0.5", len=40) / TCP(sport=54321, dport=80, flags="S", dataofs=5, window=1024) / Padding(b"\x00" * 6)
+    p2 = IP(src="10.0.0.5", dst="198.51.100.20", len=40) / TCP(sport=80, dport=54321, flags="SA", dataofs=5, window=0)
+    p3 = IP(src="198.51.100.20", dst="10.0.0.5", len=40) / TCP(sport=54321, dport=80, flags="FA", dataofs=5, window=1024)
     p1.time, p2.time, p3.time = 1000.0, 1000.01, 1000.02
 
     assert ft.ingest_scapy_packet(p1) is None
@@ -69,9 +72,22 @@ def test_flow_extractor():
     assert vec.shape == (len(sample_feats),)
     assert state.dst_port == 80
     assert state.total_packets == 3
-    # Verify Ethernet Padding did NOT corrupt TCP payload length (pure SYN/FA has 0 payload bytes)
+    # Ethernet Padding must NOT corrupt TCP payload length (pure SYN/FA has 0 payload bytes)
     assert vec[4] == 0.0, f"Expected 0.0 payload bytes despite Ethernet Padding, got {vec[4]}"
-    assert vec[6] >= 2.0
+    # CIC-IDS2017 Flag Counts are binary 0/1 indicators (not raw packet counts)
+    assert vec[6] == 1.0 and vec[7] == 1.0
+    assert vec[8] == 1024.0 and vec[9] == 0.0
+
+    # Verify UDP (non-TCP) keeps Init_Win_bytes == -1 (matching CICFlowMeter)
+    u1 = IP(src="198.51.100.25", dst="10.0.0.5", len=48) / UDP(sport=40000, dport=53, len=28) / (b"A" * 20)
+    u2 = IP(src="10.0.0.5", dst="198.51.100.25", len=48) / UDP(sport=53, dport=40000, len=28) / (b"B" * 20)
+    u1.time, u2.time = 1500.0, 1500.02
+    assert ft.ingest_scapy_packet(u1) is None
+    assert ft.ingest_scapy_packet(u2) is None
+    u_flushed = ft.flush_expired(now=1505.0)
+    assert len(u_flushed) == 1
+    _, u_vec = u_flushed[0]
+    assert u_vec[8] == -1.0 and u_vec[9] == -1.0
 
     # Verify 1-packet zero-duration flow does NOT produce artificial 1,000,000 pps spike
     p_single = IP(src="198.51.100.30", dst="10.0.0.5", len=40) / TCP(sport=44444, dport=443, flags="S", dataofs=5)
@@ -89,7 +105,60 @@ def test_flow_extractor():
         pkt.time = 3000.0 + port
         ft.ingest_scapy_packet(pkt)
     assert len(ft.flows) <= 2
-    print("[PASS] Bidirectional Scapy FlowTable (Padding fix, 1-pkt rate fix, OOM cap, thread-safe flush)")
+    print("[PASS] Bidirectional Scapy FlowTable (CICFlowMeter parity, Padding fix, OOM cap)")
+
+
+def test_behavior_analyzer_and_bpf():
+    # Safe BPF builder
+    assert build_bpf_filter([]) == "(tcp or udp)"
+    assert build_bpf_filter(["udp:51820", "tcp:5201"]) == "(tcp or udp) and not (udp port 51820) and not (tcp port 5201)"
+    try:
+        build_bpf_filter(["udp:51820; rm -rf /"])
+        raise AssertionError("Should reject malicious BPF spec")
+    except ValueError:
+        pass
+
+    analyzer = CrossFlowAnalyzer(
+        portscan_window_sec=5.0,
+        portscan_port_threshold=15,
+        dos_window_sec=5.0,
+        dos_syn_threshold=20,
+        bruteforce_window_sec=15.0,
+        bruteforce_syn_threshold=6,
+        alert_cooldown_sec=5.0,
+    )
+
+    # 1) Normal established TCP data (ACK / PSH+ACK, like iperf3/nginx) must NEVER trigger
+    for i in range(50):
+        assert analyzer.inspect_packet("158.180.69.73", "10.0.0.100", 58134 + i, tcp_flags=0x18, ts=100.0 + i * 0.01) is None
+
+    # 2) PortScan: 15 distinct TCP SYN ports within 5s -> immediate PortScan alert
+    ps_evt = None
+    for port in range(1, 20):
+        evt = analyzer.inspect_packet("198.51.100.55", "10.0.0.100", port, tcp_flags=0x02, ts=200.0 + port * 0.05)
+        if evt is not None:
+            ps_evt = evt
+            break
+    assert ps_evt is not None and ps_evt["predicted_class"] == "PortScan"
+
+    # 3) BruteForce: repeated SSH port 22 SYNs -> BruteForce alert
+    bf_evt = None
+    for i in range(10):
+        evt = analyzer.inspect_packet("203.0.113.88", "10.0.0.100", 22, tcp_flags=0x02, ts=300.0 + i * 0.2)
+        if evt is not None:
+            bf_evt = evt
+            break
+    assert bf_evt is not None and bf_evt["predicted_class"] == "BruteForce"
+
+    # 4) DoS: rapid SYN flood to single port 80 -> DoS alert
+    dos_evt = None
+    for i in range(25):
+        evt = analyzer.inspect_packet("185.220.101.9", "10.0.0.100", 80, tcp_flags=0x02, ts=400.0 + i * 0.05)
+        if evt is not None:
+            dos_evt = evt
+            break
+    assert dos_evt is not None and dos_evt["predicted_class"] == "DoS"
+    print("[PASS] CrossFlowAnalyzer (PortScan, BruteForce, DoS, 0% ACK FP) & Safe BPF Builder")
 
 
 def test_firewall_policies_and_vps_safeguards():
@@ -155,5 +224,6 @@ if __name__ == "__main__":
     test_models_pytorch()
     test_onnx_inference_engine()
     test_flow_extractor()
+    test_behavior_analyzer_and_bpf()
     test_firewall_policies_and_vps_safeguards()
     print("\nALL UNIT TESTS PASSED!")

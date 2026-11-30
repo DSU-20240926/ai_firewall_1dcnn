@@ -13,3 +13,4 @@ firewall_1dcnn/data/processed/*
 firewall_1dcnn/artifacts/firewall_events.db
 firewall_1dcnn/artifacts/firewall_events.db-wal
 firewall_1dcnn/artifacts/firewall_events.db-shm
+firewall_1dcnn/ips_config.json

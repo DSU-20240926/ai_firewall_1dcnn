@@ -1,0 +1,26 @@
+{
+  "mode": "live",
+  "backend": "onnx",
+  "iface": null,
+  "duration": 0,
+  "threshold": 0.85,
+  "flow_timeout": 3.0,
+  "min_packets": 2,
+  "whitelist": [],
+  "ignore_ports": [
+    "udp:51820"
+  ],
+  "whitelist_private": false,
+  "no_whitelist_docker": false,
+  "inspect_outbound": false,
+  "portscan_ttl": 300,
+  "max_ttl": 120,
+  "live_iptables": false,
+  "docker_user": false,
+  "cleanup_on_exit": true,
+  "no_hybrid": false,
+  "portscan_ports": 15,
+  "dos_syns": 120,
+  "bruteforce_syns": 12,
+  "verbose": false
+}

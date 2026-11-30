@@ -47,7 +47,7 @@ class BiFlowState:
     bwd_psh: int = 0
     bwd_urg: int = 0
 
-    def update(self, ts: float, is_fwd: bool, pkt_len: int, payload_len: int, hdr_len: int, tcp_flags: int = 0, win_size: int = 0) -> None:
+    def update(self, ts: float, is_fwd: bool, pkt_len: int, payload_len: int, hdr_len: int, tcp_flags: int = 0, win_size: int = -1) -> None:
         self.last_time = max(self.last_time, ts)
         self.all_lengths.append(float(payload_len))
         self.all_times.append(ts)
@@ -56,7 +56,7 @@ class BiFlowState:
             self.fwd_lengths.append(float(payload_len))
             self.fwd_times.append(ts)
             self.fwd_hdr_bytes += hdr_len
-            if self.fwd_init_win == -1:
+            if win_size >= 0 and self.fwd_init_win == -1:
                 self.fwd_init_win = win_size
             if payload_len > 0:
                 self.fwd_act_data_pkts += 1
@@ -70,7 +70,7 @@ class BiFlowState:
             self.bwd_lengths.append(float(payload_len))
             self.bwd_times.append(ts)
             self.bwd_hdr_bytes += hdr_len
-            if self.bwd_init_win == -1:
+            if win_size >= 0 and self.bwd_init_win == -1:
                 self.bwd_init_win = win_size
             if tcp_flags & 0x08:
                 self.bwd_psh += 1
@@ -164,10 +164,10 @@ class BiFlowState:
             "Bwd IAT Std": b_iat_std,
             "Bwd IAT Max": b_iat_max,
             "Bwd IAT Min": b_iat_min,
-            "Fwd PSH Flags": float(self.fwd_psh),
-            "Bwd PSH Flags": float(self.bwd_psh),
-            "Fwd URG Flags": float(self.fwd_urg),
-            "Bwd URG Flags": float(self.bwd_urg),
+            "Fwd PSH Flags": 1.0 if self.fwd_psh > 0 else 0.0,
+            "Bwd PSH Flags": 1.0 if self.bwd_psh > 0 else 0.0,
+            "Fwd URG Flags": 1.0 if self.fwd_urg > 0 else 0.0,
+            "Bwd URG Flags": 1.0 if self.bwd_urg > 0 else 0.0,
             "Fwd Header Length": self.fwd_hdr_bytes,
             "Fwd Header Length_duplicated_0": self.fwd_hdr_bytes,
             "Bwd Header Length": self.bwd_hdr_bytes,
@@ -178,14 +178,14 @@ class BiFlowState:
             "Packet Length Mean": all_mean,
             "Packet Length Std": all_std,
             "Packet Length Variance": all_std ** 2,
-            "FIN Flag Count": float(self.flags["FIN"]),
-            "SYN Flag Count": float(self.flags["SYN"]),
-            "RST Flag Count": float(self.flags["RST"]),
-            "PSH Flag Count": float(self.flags["PSH"]),
-            "ACK Flag Count": float(self.flags["ACK"]),
-            "URG Flag Count": float(self.flags["URG"]),
-            "CWE Flag Count": float(self.flags["CWE"]),
-            "ECE Flag Count": float(self.flags["ECE"]),
+            "FIN Flag Count": 1.0 if self.flags["FIN"] > 0 else 0.0,
+            "SYN Flag Count": 1.0 if self.flags["SYN"] > 0 else 0.0,
+            "RST Flag Count": 1.0 if self.flags["RST"] > 0 else 0.0,
+            "PSH Flag Count": 1.0 if self.flags["PSH"] > 0 else 0.0,
+            "ACK Flag Count": 1.0 if self.flags["ACK"] > 0 else 0.0,
+            "URG Flag Count": 1.0 if self.flags["URG"] > 0 else 0.0,
+            "CWE Flag Count": 1.0 if self.flags["CWE"] > 0 else 0.0,
+            "ECE Flag Count": 1.0 if self.flags["ECE"] > 0 else 0.0,
             "Down/Up Ratio": float(n_bwd // max(n_fwd, 1)) if n_fwd > 0 else 0.0,
             "Average Packet Size": all_tot / max(n_all, 1),
             "Avg Fwd Segment Size": fwd_mean,
@@ -237,7 +237,7 @@ class FlowTable:
 
         ip_hdr_len = int((ip.ihl or 5) * 4)
         ip_total_len = int(ip.len) if ip.len is not None else None
-        src_port, dst_port, tcp_flags, win_size, hdr_len, payload_len = 0, 0, 0, 0, ip_hdr_len, 0
+        src_port, dst_port, tcp_flags, win_size, hdr_len, payload_len = 0, 0, 0, -1, ip_hdr_len, 0
         if pkt.haslayer(TCP):
             tcp = pkt[TCP]
             src_port, dst_port = int(tcp.sport), int(tcp.dport)
