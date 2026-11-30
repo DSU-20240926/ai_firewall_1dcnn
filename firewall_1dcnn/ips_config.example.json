@@ -15,7 +15,7 @@
   "inspect_outbound": false,
   "portscan_ttl": 300,
   "max_ttl": 120,
-  "live_iptables": false,
+  "live_iptables": true,
   "docker_user": false,
   "cleanup_on_exit": true,
   "no_hybrid": false,
@@ -24,6 +24,9 @@
   "bruteforce_syns": 12,
   "dns_udp_pkts": 50,
   "udp_flood_pkts": 200,
-  "record_benign": false,
+  "record_benign": true,
+  "with_dashboard": true,
+  "dashboard_host": "127.0.0.1",
+  "dashboard_port": 8000,
   "verbose": false
 }

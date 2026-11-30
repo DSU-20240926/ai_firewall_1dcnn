@@ -40,6 +40,16 @@ fw_ctrl = FirewallController(
 _sim_lock = threading.Lock()
 _sim_running = False
 
+
+def bind_runtime(live_db: FirewallDatabase, live_fw: FirewallController) -> None:
+    """Attach an active IPSDaemon's DB & FirewallController so firewall + dashboard share one process."""
+    global db, fw_ctrl
+    old_fw = fw_ctrl
+    db = live_db
+    fw_ctrl = live_fw
+    if old_fw is not None and old_fw is not live_fw:
+        old_fw.shutdown(cleanup_rules=False)
+
 DASHBOARD_HTML = """<!DOCTYPE html>
 <html lang="ko">
 <head>
@@ -250,6 +260,7 @@ def index():
 def api_summary():
     summary = db.get_summary()
     summary["live_iptables"] = not fw_ctrl.dry_run
+    summary["threshold"] = fw_ctrl.confidence_threshold
     summary["replay_available"] = (config.DATA_PROCESSED_DIR / "X_test_raw.npy").exists()
     return summary
 

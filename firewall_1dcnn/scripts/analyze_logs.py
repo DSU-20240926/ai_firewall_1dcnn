@@ -96,10 +96,18 @@ def main() -> None:
         )
 
     report = "\n".join(lines) + "\n"
-    out_path = log_dir / "live_test_summary.md"
-    out_path.write_text(report, encoding="utf-8")
     print(report)
-    print(f"[Saved] {out_path}")
+    out_path = log_dir / "live_test_summary.md"
+    try:
+        out_path.write_text(report, encoding="utf-8")
+        print(f"[Saved] {out_path}")
+    except PermissionError:
+        fallback = Path("/tmp/live_test_summary.md") if Path("/tmp").exists() else (config.BASE_DIR / "live_test_summary.md")
+        try:
+            fallback.write_text(report, encoding="utf-8")
+            print(f"[Saved] {fallback} (Note: {log_dir} is owned by root; run `sudo chown -R $USER:$USER {log_dir}` once)")
+        except Exception:
+            print(f"[Note] Printed above; run with `sudo` or `sudo chown -R $USER:$USER {log_dir}` to save file.")
 
 
 if __name__ == "__main__":

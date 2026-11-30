@@ -59,13 +59,67 @@ class AnalysisLogger:
       - `artifacts/logs/vps_benign_samples.jsonl`    : optional raw 52-d vectors for VPS fine-tuning
     """
 
-    def __init__(self, log_dir: Path | None = None, record_benign_vectors: bool = False):
+    def __init__(
+        self,
+        log_dir: Path | None = None,
+        record_benign_vectors: bool = False,
+        max_benign_vectors: int = 30_000,
+        retain_days: int = 14,
+    ):
         self.log_dir = Path(log_dir) if log_dir else (config.ARTIFACTS_DIR / "logs")
         self.log_dir.mkdir(parents=True, exist_ok=True)
+        self._chown_to_project_owner(self.log_dir)
         self.record_benign_vectors = bool(record_benign_vectors)
+        self.max_benign_vectors = int(max_benign_vectors)
+        self.retain_days = int(retain_days)
         self._lock = threading.Lock()
         self.alerts_log_path = self.log_dir / "ips_alerts.log"
         self.benign_vec_path = self.log_dir / "vps_benign_samples.jsonl"
+        self._benign_count = self._count_existing_lines(self.benign_vec_path) if self.record_benign_vectors else 0
+        self._prune_old_logs()
+
+    @staticmethod
+    def _count_existing_lines(path: Path) -> int:
+        if not path.exists():
+            return 0
+        try:
+            with open(path, "r", encoding="utf-8", errors="ignore") as f:
+                return sum(1 for _ in f)
+        except Exception:
+            return 0
+
+    @staticmethod
+    def _chown_to_project_owner(path: Path) -> None:
+        """Keep logs owned by the non-root project user (works under both `sudo` and `systemd`)."""
+        if not hasattr(os, "chown"):
+            return
+        uid = gid = None
+        uid_s, gid_s = os.environ.get("SUDO_UID"), os.environ.get("SUDO_GID")
+        if uid_s and gid_s:
+            uid, gid = int(uid_s), int(gid_s)
+        else:
+            try:
+                st = config.BASE_DIR.stat()
+                if st.st_uid != 0:
+                    uid, gid = st.st_uid, st.st_gid
+            except Exception:
+                pass
+        if uid is not None and gid is not None:
+            try:
+                os.chown(path, uid, gid)
+            except Exception:
+                pass
+
+    def _prune_old_logs(self) -> None:
+        if self.retain_days <= 0:
+            return
+        cutoff = time.time() - (self.retain_days * 86400)
+        for p in self.log_dir.glob("ips_events_*.jsonl"):
+            try:
+                if p.stat().st_mtime < cutoff:
+                    p.unlink()
+            except Exception:
+                pass
 
     def current_events_path(self) -> Path:
         day = datetime.now().strftime("%Y-%m-%d")
@@ -76,9 +130,14 @@ class AnalysisLogger:
         payload = {"ts": now_str, **record}
         line = json.dumps(payload, ensure_ascii=False)
         with self._lock:
-            with open(self.current_events_path(), "a", encoding="utf-8") as f:
+            ev_path = self.current_events_path()
+            is_new_ev = not ev_path.exists()
+            with open(ev_path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
+            if is_new_ev:
+                self._chown_to_project_owner(ev_path)
             if is_alert:
+                is_new_al = not self.alerts_log_path.exists()
                 alert_line = (
                     f"[{now_str}] [{payload.get('engine', 'IPS')}] {payload.get('predicted_class')} "
                     f"({float(payload.get('confidence', 0.0))*100:.1f}%) "
@@ -89,9 +148,11 @@ class AnalysisLogger:
                 )
                 with open(self.alerts_log_path, "a", encoding="utf-8") as f:
                     f.write(alert_line)
+                if is_new_al:
+                    self._chown_to_project_owner(self.alerts_log_path)
 
     def log_benign_vector(self, src_ip: str, dst_port: int, protocol: str, feature_vec: np.ndarray) -> None:
-        if not self.record_benign_vectors:
+        if not self.record_benign_vectors or self._benign_count >= self.max_benign_vectors:
             return
         entry = {
             "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -102,8 +163,14 @@ class AnalysisLogger:
             "features": [round(float(x), 6) for x in feature_vec.tolist()],
         }
         with self._lock:
+            if self._benign_count >= self.max_benign_vectors:
+                return
+            is_new = not self.benign_vec_path.exists()
             with open(self.benign_vec_path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+            self._benign_count += 1
+            if is_new:
+                self._chown_to_project_owner(self.benign_vec_path)
 
 
 def detect_default_linux_iface() -> str | None:
@@ -340,6 +407,34 @@ class IPSDaemon:
             also_docker_user=also_docker_user,
         )
         self.analysis_logger = AnalysisLogger(log_dir=log_dir, record_benign_vectors=record_benign)
+        self._dash_server = None
+        self._dash_thread: threading.Thread | None = None
+        AnalysisLogger._chown_to_project_owner(config.DB_PATH)
+
+    def start_embedded_dashboard(self, host: str = "127.0.0.1", port: int = 8000) -> None:
+        import uvicorn
+        from src import dashboard as dash_mod
+
+        dash_mod.bind_runtime(self.db, self.firewall)
+        uv_cfg = uvicorn.Config(
+            dash_mod.app,
+            host=host,
+            port=int(port),
+            log_level="warning",
+            access_log=False,
+        )
+        server = uvicorn.Server(uv_cfg)
+        server.install_signal_handlers = lambda: None
+        self._dash_server = server
+        self._dash_thread = threading.Thread(target=server.run, daemon=True)
+        self._dash_thread.start()
+        print(f"[IPS Web] Embedded SOC Dashboard running at http://{host}:{port} (shared live firewall state)", flush=True)
+
+    def stop_embedded_dashboard(self) -> None:
+        if self._dash_server is not None:
+            self._dash_server.should_exit = True
+        if self._dash_thread is not None and self._dash_thread.is_alive():
+            self._dash_thread.join(timeout=3.0)
 
     def inspect_flow(
         self,
@@ -390,7 +485,8 @@ class IPSDaemon:
         if write_analysis_log:
             is_alert = fw_res["action"] in ("TEMP_DROP", "PERM_DROP", "WHITELISTED")
             self.analysis_logger.log_event(result, is_alert=is_alert)
-            if pred_cls == "BENIGN" and conf >= 0.90 and not already_scaled:
+            # Record both high-confidence BENIGN flows AND whitelisted admin hard-negatives
+            if not already_scaled and ((pred_cls == "BENIGN" and conf >= 0.90) or fw_res["action"] == "WHITELISTED"):
                 self.analysis_logger.log_benign_vector(src_ip, dst_port, protocol, feature_vec)
         return result
 
@@ -751,6 +847,9 @@ def main():
     parser.add_argument("--udp-flood-pkts", type=int, default=200, help="Hybrid UDP Flood DDoS threshold: single-port UDP packets in 5s")
     parser.add_argument("--log-dir", type=str, default=None, help="Directory for daily JSONL & alert analysis logs (default: artifacts/logs)")
     parser.add_argument("--record-benign", action="store_true", help="Save verified BENIGN 52-d vectors to artifacts/logs/vps_benign_samples.jsonl")
+    parser.add_argument("--with-dashboard", action="store_true", help="Also run embedded SOC Web Dashboard in the same process")
+    parser.add_argument("--dashboard-host", type=str, default="127.0.0.1", help="Embedded dashboard bind host (default: 127.0.0.1)")
+    parser.add_argument("--dashboard-port", type=int, default=8000, help="Embedded dashboard bind port (default: 8000)")
     parser.add_argument("--verbose", action="store_true", help="Print every inspected flow (including BENIGN)")
 
     if pre_args.config:
@@ -776,6 +875,8 @@ def main():
         record_benign=args.record_benign,
     )
     try:
+        if args.with_dashboard:
+            daemon.start_embedded_dashboard(host=args.dashboard_host, port=args.dashboard_port)
         if args.mode == "replay":
             daemon.run_replay_benchmark(num_flows=args.flows, reset_db=True, delay_sec=args.delay)
         else:
@@ -797,6 +898,7 @@ def main():
                 verbose=args.verbose,
             )
     finally:
+        daemon.stop_embedded_dashboard()
         daemon.firewall.shutdown(cleanup_rules=args.cleanup_on_exit)
 
 

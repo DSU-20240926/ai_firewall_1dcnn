@@ -185,7 +185,7 @@ def test_behavior_analyzer_and_bpf():
 
 def test_analysis_logger():
     with tempfile.TemporaryDirectory() as tmpdir:
-        logger = AnalysisLogger(log_dir=Path(tmpdir), record_benign_vectors=True)
+        logger = AnalysisLogger(log_dir=Path(tmpdir), record_benign_vectors=True, max_benign_vectors=2)
         logger.log_event(
             {
                 "engine": "HYBRID",
@@ -202,14 +202,32 @@ def test_analysis_logger():
             },
             is_alert=True,
         )
-        logger.log_benign_vector("10.0.0.5", 443, "TCP", np.zeros(config.TARGET_NUM_FEATURES, dtype=np.float32))
+        for _ in range(5):
+            logger.log_benign_vector("10.0.0.5", 443, "TCP", np.zeros(config.TARGET_NUM_FEATURES, dtype=np.float32))
         events_lines = logger.current_events_path().read_text(encoding="utf-8").splitlines()
         alert_lines = logger.alerts_log_path.read_text(encoding="utf-8").splitlines()
         benign_lines = logger.benign_vec_path.read_text(encoding="utf-8").splitlines()
         assert len(events_lines) == 1 and json.loads(events_lines[0])["predicted_class"] == "DDoS"
         assert len(alert_lines) == 1 and "crossflow_dns_amp=50/5s" in alert_lines[0]
-        assert len(benign_lines) == 1 and len(json.loads(benign_lines[0])["features"]) == config.TARGET_NUM_FEATURES
-    print("[PASS] AnalysisLogger (daily JSONL, alerts.log, benign vector recorder)")
+        assert len(benign_lines) == 2 and len(json.loads(benign_lines[0])["features"]) == config.TARGET_NUM_FEATURES
+    print("[PASS] AnalysisLogger (daily JSONL, alerts.log, benign vector cap)")
+
+
+def test_dashboard_runtime_binding():
+    from src import dashboard as dash_mod
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        db = FirewallDatabase(Path(tmpdir) / "dash.db")
+        fw = FirewallController(db, dry_run=True, confidence_threshold=0.88)
+        try:
+            dash_mod.bind_runtime(db, fw)
+            data = dash_mod.api_summary()
+            assert data["live_iptables"] is False
+            assert abs(data["threshold"] - 0.88) < 1e-6
+            assert "1D-CNN" in dash_mod.index()
+        finally:
+            fw.shutdown()
+    print("[PASS] Embedded Dashboard bind_runtime (shared live DB & FirewallController)")
 
 
 def test_firewall_policies_and_vps_safeguards():
@@ -268,5 +286,6 @@ if __name__ == "__main__":
     test_flow_extractor()
     test_behavior_analyzer_and_bpf()
     test_analysis_logger()
+    test_dashboard_runtime_binding()
     test_firewall_policies_and_vps_safeguards()
     print("\nALL UNIT TESTS PASSED!")

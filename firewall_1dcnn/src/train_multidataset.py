@@ -328,7 +328,7 @@ def _download_hf_dataset_files(
     dest_dir: Path,
     priority_keywords: list[str],
     max_files: int,
-    max_file_mb: float = 1200.0,
+    max_file_mb: float = 2500.0,
 ) -> list[Path]:
     """Dynamically discover and download clean Parquet/CSV files from verified HF repos."""
     dest_dir.mkdir(parents=True, exist_ok=True)
@@ -360,13 +360,14 @@ def _download_hf_dataset_files(
             selected = candidates[:max_files]
             downloaded = []
             for _, _, _, rel_path, sz in selected:
-                fname = Path(rel_path).name
-                out_p = dest_dir / fname
+                safe_name = rel_path.replace("/", "_").replace("\\", "_")
+                out_p = dest_dir / safe_name
                 if not out_p.exists():
                     print(f"    [Download] {repo_id}/{rel_path} ({sz / 1e6:.1f} MB)...", flush=True)
                     cached = hf_hub_download(repo_id=repo_id, filename=rel_path, repo_type="dataset")
                     shutil.copy2(cached, out_p)
-                downloaded.append(out_p)
+                if out_p not in downloaded:
+                    downloaded.append(out_p)
             if downloaded:
                 return downloaded
         except Exception as exc:
