@@ -1,0 +1,130 @@
+{
+  "best_epoch": 8,
+  "total_train_sec": 257.46,
+  "onnx_file_mb": 0.486,
+  "onnx_max_abs_diff": 5.7e-06,
+  "sources": {
+    "CIC-IDS2017": {
+      "train": 1748560,
+      "val": 374692,
+      "test": 374692
+    },
+    "CIC-DDoS2019": {
+      "train": 245000,
+      "val": 52500,
+      "test": 52500,
+      "dns_ddos_test_rows": 0
+    }
+  },
+  "combined_test_argmax": {
+    "accuracy_pct": 99.841,
+    "macro_f1_pct": 94.69,
+    "weighted_f1_pct": 99.85,
+    "benign_fpr_pct": 0.1679,
+    "attack_recall_pct": 99.878
+  },
+  "combined_test_th085": {
+    "accuracy_pct": 99.845,
+    "macro_f1_pct": 93.825,
+    "weighted_f1_pct": 99.838,
+    "benign_fpr_pct": 0.0677,
+    "attack_recall_pct": 99.612
+  },
+  "cic2017_test_argmax": {
+    "accuracy_pct": 99.822,
+    "macro_f1_pct": 94.676,
+    "weighted_f1_pct": 99.832,
+    "benign_fpr_pct": 0.1689,
+    "attack_recall_pct": 99.801
+  },
+  "cic2017_test_th085": {
+    "accuracy_pct": 99.839,
+    "macro_f1_pct": 93.82,
+    "weighted_f1_pct": 99.83,
+    "benign_fpr_pct": 0.0679,
+    "attack_recall_pct": 99.402
+  },
+  "dns_reflection_ddos_recall_th085_pct": null,
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.09249,
+      "accuracy_pct": 99.743,
+      "macro_f1_pct": 92.131,
+      "weighted_f1_pct": 99.733,
+      "benign_fpr_pct": 0.1243,
+      "attack_recall_pct": 99.394,
+      "sec": 34.9
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.01327,
+      "accuracy_pct": 99.764,
+      "macro_f1_pct": 93.871,
+      "weighted_f1_pct": 99.766,
+      "benign_fpr_pct": 0.2325,
+      "attack_recall_pct": 99.768,
+      "sec": 30.1
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.01035,
+      "accuracy_pct": 99.794,
+      "macro_f1_pct": 94.388,
+      "weighted_f1_pct": 99.796,
+      "benign_fpr_pct": 0.1463,
+      "attack_recall_pct": 99.648,
+      "sec": 30.7
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.00903,
+      "accuracy_pct": 99.678,
+      "macro_f1_pct": 91.602,
+      "weighted_f1_pct": 99.713,
+      "benign_fpr_pct": 0.4064,
+      "attack_recall_pct": 99.927,
+      "sec": 32.6
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.00786,
+      "accuracy_pct": 99.784,
+      "macro_f1_pct": 93.597,
+      "weighted_f1_pct": 99.802,
+      "benign_fpr_pct": 0.2353,
+      "attack_recall_pct": 99.862,
+      "sec": 29.8
+    },
+    {
+      "epoch": 6,
+      "train_loss": 0.00691,
+      "accuracy_pct": 99.802,
+      "macro_f1_pct": 93.936,
+      "weighted_f1_pct": 99.815,
+      "benign_fpr_pct": 0.1835,
+      "attack_recall_pct": 99.777,
+      "sec": 30.6
+    },
+    {
+      "epoch": 7,
+      "train_loss": 0.00596,
+      "accuracy_pct": 99.835,
+      "macro_f1_pct": 94.78,
+      "weighted_f1_pct": 99.845,
+      "benign_fpr_pct": 0.172,
+      "attack_recall_pct": 99.863,
+      "sec": 32.2
+    },
+    {
+      "epoch": 8,
+      "train_loss": 0.0052,
+      "accuracy_pct": 99.846,
+      "macro_f1_pct": 95.048,
+      "weighted_f1_pct": 99.854,
+      "benign_fpr_pct": 0.1593,
+      "attack_recall_pct": 99.868,
+      "sec": 30.6
+    }
+  ]
+}

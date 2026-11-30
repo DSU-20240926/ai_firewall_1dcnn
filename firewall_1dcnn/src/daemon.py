@@ -5,13 +5,15 @@ Supports:
                      triggers differential iptables policy, logs to SQLite, measures ms latency.
   - `--mode live`:   Hybrid real-time IPS combining:
                        (1) 52-feature 1D-CNN ONNX engine (single-flow deep inspection)
-                       (2) Cross-Flow Behavioral Correlator (PortScan, SYN DoS, SSH/FTP BruteForce)
-                     with Linux VPS auto-safeguards (auto WAN iface, local/SSH/DNS/gateway/Docker
-                     whitelist, kernel BPF `--ignore-ports` e.g. WireGuard `udp:51820`, and
-                     `--config ips_config.json` one-line deployment).
+                       (2) Cross-Flow Behavioral Correlator (PortScan, SYN DoS, SSH/FTP BruteForce,
+                           DNS Reflection 53/UDP & UDP Flood DDoS)
+                     with Linux VPS auto-safeguards, daily JSONL analysis logging
+                     (`artifacts/logs/ips_events_YYYY-MM-DD.jsonl` + `ips_alerts.log`),
+                     optional real benign flow capture (`--record-benign`), and `--config`.
 """
 
 import argparse
+from datetime import datetime
 import json
 import os
 import platform
@@ -45,13 +47,63 @@ def _normalize_str_list(val) -> list[str]:
     if not val:
         return []
     if isinstance(val, (list, tuple, set)):
-        out = []
-        for item in val:
-            s = str(item).strip()
-            if s:
-                out.append(s)
-        return out
+        return [str(item).strip() for item in val if str(item).strip()]
     return [item.strip() for item in str(val).split(",") if item.strip()]
+
+
+class AnalysisLogger:
+    """
+    Thread-safe persistent file logger for presentation & post-test analysis:
+      - `artifacts/logs/ips_events_YYYY-MM-DD.jsonl` : every flow/alert as structured JSON line
+      - `artifacts/logs/ips_alerts.log`              : human-readable alerts only
+      - `artifacts/logs/vps_benign_samples.jsonl`    : optional raw 52-d vectors for VPS fine-tuning
+    """
+
+    def __init__(self, log_dir: Path | None = None, record_benign_vectors: bool = False):
+        self.log_dir = Path(log_dir) if log_dir else (config.ARTIFACTS_DIR / "logs")
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.record_benign_vectors = bool(record_benign_vectors)
+        self._lock = threading.Lock()
+        self.alerts_log_path = self.log_dir / "ips_alerts.log"
+        self.benign_vec_path = self.log_dir / "vps_benign_samples.jsonl"
+
+    def current_events_path(self) -> Path:
+        day = datetime.now().strftime("%Y-%m-%d")
+        return self.log_dir / f"ips_events_{day}.jsonl"
+
+    def log_event(self, record: dict, is_alert: bool = False) -> None:
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        payload = {"ts": now_str, **record}
+        line = json.dumps(payload, ensure_ascii=False)
+        with self._lock:
+            with open(self.current_events_path(), "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+            if is_alert:
+                alert_line = (
+                    f"[{now_str}] [{payload.get('engine', 'IPS')}] {payload.get('predicted_class')} "
+                    f"({float(payload.get('confidence', 0.0))*100:.1f}%) "
+                    f"{payload.get('src_ip')} -> {payload.get('dst_ip')}:{payload.get('dst_port')} "
+                    f"({payload.get('protocol')}) | {payload.get('action')} | "
+                    f"{payload.get('reason', '')} | {payload.get('cmd', '')} "
+                    f"({payload.get('total_latency_ms', 0.0):.2f}ms)\n"
+                )
+                with open(self.alerts_log_path, "a", encoding="utf-8") as f:
+                    f.write(alert_line)
+
+    def log_benign_vector(self, src_ip: str, dst_port: int, protocol: str, feature_vec: np.ndarray) -> None:
+        if not self.record_benign_vectors:
+            return
+        entry = {
+            "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+            "src_ip": src_ip,
+            "dst_port": int(dst_port),
+            "protocol": protocol,
+            "label": "BENIGN",
+            "features": [round(float(x), 6) for x in feature_vec.tolist()],
+        }
+        with self._lock:
+            with open(self.benign_vec_path, "a", encoding="utf-8") as f:
+                f.write(json.dumps(entry, ensure_ascii=False) + "\n")
 
 
 def detect_default_linux_iface() -> str | None:
@@ -97,7 +149,6 @@ def detect_ssh_client_ips() -> set[str]:
         if val:
             ips.add(val.split()[0])
 
-    # Check active ESTABLISHED SSH connections via psutil (survives `sudo` env reset)
     try:
         import psutil
         for conn in psutil.net_connections(kind="inet"):
@@ -116,7 +167,6 @@ def detect_ssh_client_ips() -> set[str]:
     except Exception:
         pass
 
-    # Fallback: parse `who --ips` on Linux
     if platform.system().lower() == "linux":
         try:
             res = subprocess.run(["who", "--ips"], capture_output=True, text=True, timeout=2, check=False)
@@ -168,7 +218,6 @@ class InferenceEngine:
         self.scaler = None
         self.use_signed_log1p = True
 
-        # 1) Load scaler parameters (prefer portable JSON -> joblib fallback)
         json_scaler_path = config.MODELS_DIR / "log_scaler_params.json"
         log_scaler_path = config.MODELS_DIR / "log_scaler.joblib"
         legacy_scaler_path = config.MODELS_DIR / "scaler.joblib"
@@ -191,7 +240,6 @@ class InferenceEngine:
                 self.scale_ = np.asarray(self.scaler.scale_, dtype=np.float64)
                 self.scale_[self.scale_ == 0.0] = 1.0
 
-        # 2) Load 52 selected feature names (check artifacts/models first so git VPS clones always work)
         feat_candidates = [
             config.MODELS_DIR / "selected_features.json",
             config.DATA_PROCESSED_DIR / "selected_features.json",
@@ -204,7 +252,6 @@ class InferenceEngine:
         with open(feat_path, "r", encoding="utf-8") as f:
             self.selected_features = json.load(f)["selected_features"]
 
-        # 3) Load inference runtime (ONNX requires ZERO PyTorch on VPS!)
         onnx_path = config.MODELS_DIR / "traffic_1dcnn.onnx"
         if backend == "onnx" and onnx_path.exists():
             sess_opts = ort.SessionOptions()
@@ -242,7 +289,7 @@ class InferenceEngine:
             scaled = self.scaler.transform(vec)
         return np.clip(scaled.astype(np.float32), -50.0, 50.0)
 
-    def predict_single(self, raw_or_scaled_vec: np.ndarray, already_scaled: bool = False) -> tuple[str, float, float]:
+    def predict_probs(self, raw_or_scaled_vec: np.ndarray, already_scaled: bool = False) -> tuple[np.ndarray, float]:
         t0 = time.perf_counter()
         vec = raw_or_scaled_vec.reshape(1, -1)
         if not already_scaled:
@@ -259,8 +306,12 @@ class InferenceEngine:
             with self._torch.no_grad():
                 probs = self._F.softmax(self.pt_model(self._torch.from_numpy(x)), dim=1).numpy()[0]
 
+        return probs, (time.perf_counter() - t0) * 1000.0
+
+    def predict_single(self, raw_or_scaled_vec: np.ndarray, already_scaled: bool = False) -> tuple[str, float, float]:
+        probs, inf_ms = self.predict_probs(raw_or_scaled_vec, already_scaled=already_scaled)
         cls_idx = int(np.argmax(probs))
-        return config.IDX_TO_CLASS[cls_idx], float(probs[cls_idx]), (time.perf_counter() - t0) * 1000.0
+        return config.IDX_TO_CLASS[cls_idx], float(probs[cls_idx]), inf_ms
 
 
 class IPSDaemon:
@@ -273,6 +324,8 @@ class IPSDaemon:
         whitelist: set[str] | list[str] | None = None,
         max_ttl: int | None = None,
         also_docker_user: bool = False,
+        log_dir: Path | None = None,
+        record_benign: bool = False,
     ):
         self.threshold = float(threshold)
         self.engine = InferenceEngine(backend=backend)
@@ -286,10 +339,26 @@ class IPSDaemon:
             max_ttl_override=max_ttl,
             also_docker_user=also_docker_user,
         )
+        self.analysis_logger = AnalysisLogger(log_dir=log_dir, record_benign_vectors=record_benign)
 
-    def inspect_flow(self, feature_vec: np.ndarray, src_ip: str, dst_ip: str, dst_port: int, protocol: str = "TCP", already_scaled: bool = False) -> dict:
+    def inspect_flow(
+        self,
+        feature_vec: np.ndarray,
+        src_ip: str,
+        dst_ip: str,
+        dst_port: int,
+        protocol: str = "TCP",
+        already_scaled: bool = False,
+        pkts: int = 0,
+        write_analysis_log: bool = False,
+    ) -> dict:
         t_start = time.perf_counter()
-        pred_cls, conf, inf_ms = self.engine.predict_single(feature_vec, already_scaled=already_scaled)
+        probs, inf_ms = self.engine.predict_probs(feature_vec, already_scaled=already_scaled)
+        order = np.argsort(probs)[::-1]
+        pred_cls = config.IDX_TO_CLASS[int(order[0])]
+        conf = float(probs[int(order[0])])
+        top2_cls = config.IDX_TO_CLASS[int(order[1])]
+        top2_conf = float(probs[int(order[1])])
 
         if pred_cls != "BENIGN" and conf >= self.threshold:
             fw_res = self.firewall.apply_policy(src_ip, pred_cls, conf)
@@ -308,15 +377,24 @@ class IPSDaemon:
             predicted_class=pred_cls, confidence=conf, action=fw_res["action"],
             severity=fw_res["severity"], inference_ms=inf_ms, total_latency_ms=total_ms,
         )
-        return {
-            "src_ip": src_ip, "dst_ip": dst_ip, "dst_port": dst_port,
+        result = {
+            "engine": "1D-CNN",
+            "src_ip": src_ip, "dst_ip": dst_ip, "dst_port": int(dst_port),
+            "protocol": protocol, "pkts": int(pkts),
             "predicted_class": pred_cls, "confidence": round(conf, 4),
+            "top2_class": top2_cls, "top2_conf": round(top2_conf, 4),
             "action": fw_res["action"], "severity": fw_res["severity"],
             "cmd": fw_res.get("cmd", ""), "inference_ms": round(inf_ms, 4),
             "total_latency_ms": round(total_ms, 4),
         }
+        if write_analysis_log:
+            is_alert = fw_res["action"] in ("TEMP_DROP", "PERM_DROP", "WHITELISTED")
+            self.analysis_logger.log_event(result, is_alert=is_alert)
+            if pred_cls == "BENIGN" and conf >= 0.90 and not already_scaled:
+                self.analysis_logger.log_benign_vector(src_ip, dst_port, protocol, feature_vec)
+        return result
 
-    def trigger_hybrid_alert(self, event: dict) -> dict:
+    def trigger_hybrid_alert(self, event: dict, write_analysis_log: bool = True) -> dict:
         t_start = time.perf_counter()
         pred_cls = event["predicted_class"]
         conf = float(event["confidence"])
@@ -332,13 +410,18 @@ class IPSDaemon:
             predicted_class=pred_cls, confidence=conf, action=fw_res["action"],
             severity=fw_res["severity"], inference_ms=0.02, total_latency_ms=total_ms,
         )
-        return {
+        result = {
+            "engine": "HYBRID",
             "src_ip": src_ip, "dst_ip": dst_ip, "dst_port": dst_port,
+            "protocol": protocol, "pkts": 0,
             "predicted_class": pred_cls, "confidence": round(conf, 4),
             "action": fw_res["action"], "severity": fw_res["severity"],
             "cmd": fw_res.get("cmd", ""), "reason": event.get("reason", ""),
-            "total_latency_ms": round(total_ms, 4),
+            "inference_ms": 0.02, "total_latency_ms": round(total_ms, 4),
         }
+        if write_analysis_log:
+            self.analysis_logger.log_event(result, is_alert=True)
+        return result
 
     def run_replay_benchmark(self, num_flows: int = 400, reset_db: bool = True, delay_sec: float = 0.0) -> dict:
         if reset_db:
@@ -462,18 +545,17 @@ class IPSDaemon:
         portscan_ports: int = 15,
         dos_syns: int = 120,
         bruteforce_syns: int = 12,
+        dns_udp_pkts: int = 50,
+        udp_flood_pkts: int = 200,
         verbose: bool = False,
     ) -> None:
         from scapy.all import sniff
 
-        # Auto-detect Linux default WAN iface to avoid sniffing docker0/lo duplicates
         if iface is None and platform.system().lower() == "linux":
             iface = detect_default_linux_iface()
 
-        # Build validated kernel BPF filter (TCP/UDP only — eliminates ICMP false positives + ignores WireGuard ports)
         bpf_filter = build_bpf_filter(ignore_ports, base="tcp or udp")
 
-        # Auto-protect VPS local IPs, active SSH admins, default gateway, DNS, and Docker bridge range
         local_ips = detect_local_ips()
         ssh_ips = detect_ssh_client_ips()
         infra_ips = detect_gateway_and_dns_ips()
@@ -489,18 +571,29 @@ class IPSDaemon:
                 portscan_port_threshold=portscan_ports,
                 dos_syn_threshold=dos_syns,
                 bruteforce_syn_threshold=bruteforce_syns,
+                dns_udp_threshold=dns_udp_pkts,
+                udp_flood_threshold=udp_flood_pkts,
             )
             if hybrid_enabled
             else None
         )
 
         mode_str = "DRY-RUN MONITOR (NO KERNEL BLOCK)" if self.firewall.dry_run else "LIVE LINUX IPTABLES ENFORCEMENT"
-        engine_str = f"HYBRID (1D-CNN ONNX + Cross-Flow PS>={portscan_ports}/5s, DoS>={dos_syns}/5s, BF>={bruteforce_syns}/15s)" if hybrid_enabled else f"1D-CNN ONLY ({self.engine.backend})"
+        engine_str = (
+            f"HYBRID (1D-CNN ONNX + Cross-Flow PS>={portscan_ports}/5s, DoS>={dos_syns}/5s, "
+            f"BF>={bruteforce_syns}/15s, DNS-UDP>={dns_udp_pkts}/5s, UDP-Flood>={udp_flood_pkts}/5s)"
+            if hybrid_enabled
+            else f"1D-CNN ONLY ({self.engine.backend})"
+        )
         print("=" * 78)
         print(f"[IPS Live] Mode: {mode_str}")
         print(f"[IPS Live] Engine: {engine_str}")
         print(f"[IPS Live] Interface: {iface or 'scapy-default'} | BPF: {bpf_filter}")
         print(f"[IPS Live] Threshold: {self.threshold:.2f} | Flow Timeout: {flow_timeout}s | Min Packets: {min_packets} | Inbound-Only: {inbound_only}")
+        print(f"[IPS Live] Analysis Logs: {self.analysis_logger.current_events_path()}")
+        print(f"[IPS Live] Alerts Log:    {self.analysis_logger.alerts_log_path}")
+        if self.analysis_logger.record_benign_vectors:
+            print(f"[IPS Live] Recording Benign 52-d Vectors -> {self.analysis_logger.benign_vec_path}")
         if self.firewall.max_ttl_override:
             print(f"[IPS Live] Safety Cap: ALL blocks capped to TTL <= {self.firewall.max_ttl_override}s")
         if self.firewall.use_docker_user:
@@ -530,7 +623,10 @@ class IPSDaemon:
                 return
             stats["flows_inspected"] += 1
             proto_name = _proto_label(st.protocol)
-            res = self.inspect_flow(vec, st.src_ip, st.dst_ip, st.dst_port, protocol=proto_name)
+            res = self.inspect_flow(
+                vec, st.src_ip, st.dst_ip, st.dst_port,
+                protocol=proto_name, pkts=st.total_packets, write_analysis_log=True,
+            )
             if res["action"] in ("TEMP_DROP", "PERM_DROP", "WHITELISTED"):
                 stats["ai_alerts"] += 1
                 print(
@@ -558,7 +654,6 @@ class IPSDaemon:
         flusher_thread = threading.Thread(target=periodic_flusher, daemon=True)
         flusher_thread.start()
 
-        # Graceful SIGTERM handler (for systemd / kill; main thread only)
         prev_sigterm = None
         if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
             def _handle_sigterm(signum, frame):
@@ -571,11 +666,11 @@ class IPSDaemon:
             if behavior is not None:
                 h_evt = behavior.inspect_scapy_packet(pkt, local_ips)
                 if h_evt is not None:
-                    h_res = self.trigger_hybrid_alert(h_evt)
+                    h_res = self.trigger_hybrid_alert(h_evt, write_analysis_log=True)
                     stats["hybrid_alerts"] += 1
                     print(
                         f"  [ALERT][HYBRID] {h_res['predicted_class']} ({h_res['confidence']*100:.1f}%, {h_res['reason']}) "
-                        f"{h_res['src_ip']} -> {h_res['dst_ip']}:{h_res['dst_port']} (TCP) "
+                        f"{h_res['src_ip']} -> {h_res['dst_ip']}:{h_res['dst_port']} ({h_res['protocol']}) "
                         f"| {h_res['action']} | {h_res['cmd']} ({h_res['total_latency_ms']:.2f}ms)",
                         flush=True,
                     )
@@ -623,7 +718,6 @@ def _load_json_config(config_path: str) -> dict:
 
 
 def main():
-    # Pass 1: check if --config was provided so JSON values act as defaults (CLI flags still override!)
     pre_parser = argparse.ArgumentParser(add_help=False)
     pre_parser.add_argument("--config", type=str, default=None)
     pre_args, _ = pre_parser.parse_known_args()
@@ -653,6 +747,10 @@ def main():
     parser.add_argument("--portscan-ports", type=int, default=15, help="Hybrid PortScan threshold: distinct ports in 5s")
     parser.add_argument("--dos-syns", type=int, default=120, help="Hybrid DoS threshold: SYN packets to same port in 5s")
     parser.add_argument("--bruteforce-syns", type=int, default=12, help="Hybrid BruteForce threshold: SYN packets to SSH/FTP in 15s")
+    parser.add_argument("--dns-udp-pkts", type=int, default=50, help="Hybrid DNS Reflection DDoS threshold: 53/UDP packets in 5s")
+    parser.add_argument("--udp-flood-pkts", type=int, default=200, help="Hybrid UDP Flood DDoS threshold: single-port UDP packets in 5s")
+    parser.add_argument("--log-dir", type=str, default=None, help="Directory for daily JSONL & alert analysis logs (default: artifacts/logs)")
+    parser.add_argument("--record-benign", action="store_true", help="Save verified BENIGN 52-d vectors to artifacts/logs/vps_benign_samples.jsonl")
     parser.add_argument("--verbose", action="store_true", help="Print every inspected flow (including BENIGN)")
 
     if pre_args.config:
@@ -674,6 +772,8 @@ def main():
         whitelist=extra_wl,
         max_ttl=args.max_ttl,
         also_docker_user=args.docker_user,
+        log_dir=Path(args.log_dir) if args.log_dir else None,
+        record_benign=args.record_benign,
     )
     try:
         if args.mode == "replay":
@@ -692,6 +792,8 @@ def main():
                 portscan_ports=args.portscan_ports,
                 dos_syns=args.dos_syns,
                 bruteforce_syns=args.bruteforce_syns,
+                dns_udp_pkts=args.dns_udp_pkts,
+                udp_flood_pkts=args.udp_flood_pkts,
                 verbose=args.verbose,
             )
     finally:

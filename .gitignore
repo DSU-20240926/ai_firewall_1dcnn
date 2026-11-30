@@ -8,9 +8,14 @@ hwp/
 firewall_1dcnn/.venv/
 firewall_1dcnn/Python313/
 firewall_1dcnn/data/raw/
+firewall_1dcnn/data/raw_ddos2019/
+firewall_1dcnn/data/raw_ids2018/
+firewall_1dcnn/data/extra/
 firewall_1dcnn/data/processed/*
 !firewall_1dcnn/data/processed/selected_features.json
 firewall_1dcnn/artifacts/firewall_events.db
 firewall_1dcnn/artifacts/firewall_events.db-wal
 firewall_1dcnn/artifacts/firewall_events.db-shm
+firewall_1dcnn/artifacts/logs/
+firewall_1dcnn/artifacts/models/backup_exp2/
 firewall_1dcnn/ips_config.json

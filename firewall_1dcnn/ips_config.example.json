@@ -22,5 +22,8 @@
   "portscan_ports": 15,
   "dos_syns": 120,
   "bruteforce_syns": 12,
+  "dns_udp_pkts": 50,
+  "udp_flood_pkts": 200,
+  "record_benign": false,
   "verbose": false
 }

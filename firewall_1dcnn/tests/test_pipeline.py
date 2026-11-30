@@ -1,10 +1,11 @@
 """
 Automated verification tests for ONNX/PyTorch models, CICFlowMeter feature parity,
-Cross-Flow hybrid analyzer, safe BPF builder, firewall policies, CIDR whitelist,
-TTL expiry, cross-process DB unblock sync, and cleanup.
+Cross-Flow hybrid analyzer (TCP + UDP DNS Amplification/Flood), AnalysisLogger,
+safe BPF builder, firewall policies, CIDR whitelist, TTL expiry, DB sync, and cleanup.
 Runs cleanly on both Windows (full) and Linux VPS (ONNX-only, without PyTorch).
 """
 
+import json
 import sys
 import tempfile
 import time
@@ -15,7 +16,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config
 from src.behavior_analyzer import CrossFlowAnalyzer, build_bpf_filter
-from src.daemon import InferenceEngine
+from src.daemon import AnalysisLogger, InferenceEngine
 from src.database import FirewallDatabase
 from src.firewall_controller import FirewallController
 from src.flow_extractor import FlowTable
@@ -72,13 +73,11 @@ def test_flow_extractor():
     assert vec.shape == (len(sample_feats),)
     assert state.dst_port == 80
     assert state.total_packets == 3
-    # Ethernet Padding must NOT corrupt TCP payload length (pure SYN/FA has 0 payload bytes)
     assert vec[4] == 0.0, f"Expected 0.0 payload bytes despite Ethernet Padding, got {vec[4]}"
-    # CIC-IDS2017 Flag Counts are binary 0/1 indicators (not raw packet counts)
     assert vec[6] == 1.0 and vec[7] == 1.0
     assert vec[8] == 1024.0 and vec[9] == 0.0
 
-    # Verify UDP (non-TCP) keeps Init_Win_bytes == -1 (matching CICFlowMeter)
+    # UDP keeps Init_Win_bytes == -1
     u1 = IP(src="198.51.100.25", dst="10.0.0.5", len=48) / UDP(sport=40000, dport=53, len=28) / (b"A" * 20)
     u2 = IP(src="10.0.0.5", dst="198.51.100.25", len=48) / UDP(sport=53, dport=40000, len=28) / (b"B" * 20)
     u1.time, u2.time = 1500.0, 1500.02
@@ -89,7 +88,7 @@ def test_flow_extractor():
     _, u_vec = u_flushed[0]
     assert u_vec[8] == -1.0 and u_vec[9] == -1.0
 
-    # Verify 1-packet zero-duration flow does NOT produce artificial 1,000,000 pps spike
+    # Single-packet zero-duration rate fix
     p_single = IP(src="198.51.100.30", dst="10.0.0.5", len=40) / TCP(sport=44444, dport=443, flags="S", dataofs=5)
     p_single.time = 2000.0
     assert ft.ingest_scapy_packet(p_single) is None
@@ -97,9 +96,9 @@ def test_flow_extractor():
     assert len(flushed) == 1
     st_single, vec_single = flushed[0]
     assert st_single.total_packets == 1
-    assert vec_single[5] == 0.0, f"Expected 0.0 pps for single-packet zero-duration flow, got {vec_single[5]}"
+    assert vec_single[5] == 0.0
 
-    # Verify max_active_flows eviction cap (prevents OOM on 1GB RAM VPS)
+    # max_active_flows OOM cap
     for port in (1001, 1002, 1003):
         pkt = IP(src="198.51.100.40", dst="10.0.0.5", len=40) / TCP(sport=port, dport=80, flags="S", dataofs=5)
         pkt.time = 3000.0 + port
@@ -109,7 +108,6 @@ def test_flow_extractor():
 
 
 def test_behavior_analyzer_and_bpf():
-    # Safe BPF builder
     assert build_bpf_filter([]) == "(tcp or udp)"
     assert build_bpf_filter(["udp:51820", "tcp:5201"]) == "(tcp or udp) and not (udp port 51820) and not (tcp port 5201)"
     try:
@@ -125,14 +123,18 @@ def test_behavior_analyzer_and_bpf():
         dos_syn_threshold=20,
         bruteforce_window_sec=15.0,
         bruteforce_syn_threshold=6,
+        dns_window_sec=5.0,
+        dns_udp_threshold=10,
+        udp_window_sec=5.0,
+        udp_flood_threshold=25,
         alert_cooldown_sec=5.0,
     )
 
-    # 1) Normal established TCP data (ACK / PSH+ACK, like iperf3/nginx) must NEVER trigger
+    # Normal established TCP ACK/PSH+ACK traffic -> 0% FP
     for i in range(50):
         assert analyzer.inspect_packet("158.180.69.73", "10.0.0.100", 58134 + i, tcp_flags=0x18, ts=100.0 + i * 0.01) is None
 
-    # 2) PortScan: 15 distinct TCP SYN ports within 5s -> immediate PortScan alert
+    # PortScan
     ps_evt = None
     for port in range(1, 20):
         evt = analyzer.inspect_packet("198.51.100.55", "10.0.0.100", port, tcp_flags=0x02, ts=200.0 + port * 0.05)
@@ -141,7 +143,7 @@ def test_behavior_analyzer_and_bpf():
             break
     assert ps_evt is not None and ps_evt["predicted_class"] == "PortScan"
 
-    # 3) BruteForce: repeated SSH port 22 SYNs -> BruteForce alert
+    # BruteForce
     bf_evt = None
     for i in range(10):
         evt = analyzer.inspect_packet("203.0.113.88", "10.0.0.100", 22, tcp_flags=0x02, ts=300.0 + i * 0.2)
@@ -150,7 +152,7 @@ def test_behavior_analyzer_and_bpf():
             break
     assert bf_evt is not None and bf_evt["predicted_class"] == "BruteForce"
 
-    # 4) DoS: rapid SYN flood to single port 80 -> DoS alert
+    # TCP SYN DoS
     dos_evt = None
     for i in range(25):
         evt = analyzer.inspect_packet("185.220.101.9", "10.0.0.100", 80, tcp_flags=0x02, ts=400.0 + i * 0.05)
@@ -158,7 +160,56 @@ def test_behavior_analyzer_and_bpf():
             dos_evt = evt
             break
     assert dos_evt is not None and dos_evt["predicted_class"] == "DoS"
-    print("[PASS] CrossFlowAnalyzer (PortScan, BruteForce, DoS, 0% ACK FP) & Safe BPF Builder")
+
+    # UDP DNS Reflection/Amplification (53/UDP) -> DDoS
+    dns_evt = None
+    for i in range(12):
+        evt = analyzer.inspect_udp_packet("198.51.100.99", "10.0.0.100", 53, ts=500.0 + i * 0.05)
+        if evt is not None:
+            dns_evt = evt
+            break
+    assert dns_evt is not None and dns_evt["predicted_class"] == "DDoS" and "dns_amp" in dns_evt["reason"]
+
+    # Normal brief SIP (5060/UDP, 5 packets) -> 0% FP; high-rate UDP flood -> DDoS
+    for i in range(5):
+        assert analyzer.inspect_udp_packet("198.51.100.101", "10.0.0.100", 5060, ts=600.0 + i * 0.2) is None
+    udp_evt = None
+    for i in range(30):
+        evt = analyzer.inspect_udp_packet("198.51.100.102", "10.0.0.100", 5060, ts=700.0 + i * 0.02)
+        if evt is not None:
+            udp_evt = evt
+            break
+    assert udp_evt is not None and udp_evt["predicted_class"] == "DDoS" and "udp_flood" in udp_evt["reason"]
+    print("[PASS] CrossFlowAnalyzer (PortScan, BruteForce, DoS, DNS-Amp DDoS, UDP Flood) & Safe BPF")
+
+
+def test_analysis_logger():
+    with tempfile.TemporaryDirectory() as tmpdir:
+        logger = AnalysisLogger(log_dir=Path(tmpdir), record_benign_vectors=True)
+        logger.log_event(
+            {
+                "engine": "HYBRID",
+                "src_ip": "198.51.100.99",
+                "dst_ip": "10.0.0.100",
+                "dst_port": 53,
+                "protocol": "UDP",
+                "predicted_class": "DDoS",
+                "confidence": 0.98,
+                "action": "PERM_DROP",
+                "reason": "crossflow_dns_amp=50/5s",
+                "cmd": "[SIMULATED] iptables -I INPUT -s 198.51.100.99 -j DROP",
+                "total_latency_ms": 5.12,
+            },
+            is_alert=True,
+        )
+        logger.log_benign_vector("10.0.0.5", 443, "TCP", np.zeros(config.TARGET_NUM_FEATURES, dtype=np.float32))
+        events_lines = logger.current_events_path().read_text(encoding="utf-8").splitlines()
+        alert_lines = logger.alerts_log_path.read_text(encoding="utf-8").splitlines()
+        benign_lines = logger.benign_vec_path.read_text(encoding="utf-8").splitlines()
+        assert len(events_lines) == 1 and json.loads(events_lines[0])["predicted_class"] == "DDoS"
+        assert len(alert_lines) == 1 and "crossflow_dns_amp=50/5s" in alert_lines[0]
+        assert len(benign_lines) == 1 and len(json.loads(benign_lines[0])["features"]) == config.TARGET_NUM_FEATURES
+    print("[PASS] AnalysisLogger (daily JSONL, alerts.log, benign vector recorder)")
 
 
 def test_firewall_policies_and_vps_safeguards():
@@ -172,28 +223,21 @@ def test_firewall_policies_and_vps_safeguards():
             confidence_threshold=0.80,
         )
         try:
-            # Whitelist (single IP, loopback, CIDR Docker range)
             assert fw.apply_policy("127.0.0.1", "DDoS", 0.99)["action"] == "WHITELISTED"
             assert fw.apply_policy("172.17.0.5", "DDoS", 0.99)["action"] == "WHITELISTED"
             assert fw.apply_policy("198.51.100.250", "DoS", 0.99)["action"] == "WHITELISTED"
-            # Injection safety
             assert fw.apply_policy("1.2.3.4; rm -rf /", "DDoS", 0.99)["action"] == "INVALID_IP"
-            # Custom confidence threshold (0.80 instead of hardcoded 0.85)
             assert fw.apply_policy("203.0.113.5", "DDoS", 0.72)["action"] == "MONITOR_LOW_CONF"
             r_custom = fw.apply_policy("203.0.113.6", "DDoS", 0.82)
             assert r_custom["blocked"] and r_custom["action"] == "PERM_DROP"
 
-            # Permanent block + cross-process manual unblock resync test
             r_perm = fw.apply_policy("203.0.113.10", "DDoS", 0.97)
             assert r_perm["blocked"] and r_perm["action"] == "PERM_DROP"
             assert "iptables -I INPUT -s 203.0.113.10 -j DROP" in r_perm["cmd"]
-            # Simulate dashboard process unblocking the IP directly in SQLite
             db.mark_unblocked("203.0.113.10", reason="ADMIN_MANUAL_UNBLOCK")
-            # Next attack must re-block (not return stale already_blocked=True!)
             r_reblock = fw.apply_policy("203.0.113.10", "DDoS", 0.98)
             assert r_reblock["blocked"] and not r_reblock["already_blocked"]
 
-            # PortScan TTL auto-unblock
             r_tmp = fw.apply_policy("198.51.100.77", "PortScan", 0.95)
             assert r_tmp["blocked"] and r_tmp["action"] == "TEMP_DROP"
             assert "198.51.100.77" in {b["ip"] for b in db.get_blocked_ips(active_only=True)}
@@ -203,13 +247,11 @@ def test_firewall_policies_and_vps_safeguards():
             assert "198.51.100.77" not in active_after
             assert "203.0.113.10" in active_after
 
-            # Cleanup on shutdown removes all managed rules
             fw.shutdown(cleanup_rules=True)
             assert len(db.get_blocked_ips(active_only=True)) == 0
         finally:
             fw.shutdown()
 
-        # Verify safety max_ttl_override converts PERM_DROP -> TEMP_DROP
         fw_safe = FirewallController(db, dry_run=True, max_ttl_override=2)
         try:
             r_cap = fw_safe.apply_policy("203.0.113.99", "DDoS", 0.99)
@@ -225,5 +267,6 @@ if __name__ == "__main__":
     test_onnx_inference_engine()
     test_flow_extractor()
     test_behavior_analyzer_and_bpf()
+    test_analysis_logger()
     test_firewall_policies_and_vps_safeguards()
     print("\nALL UNIT TESTS PASSED!")
