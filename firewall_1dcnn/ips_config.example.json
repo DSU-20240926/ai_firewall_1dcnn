@@ -7,6 +7,7 @@
   "flow_timeout": 3.0,
   "min_packets": 2,
   "whitelist": [],
+  "auto_whitelist_lan": true,
   "ignore_ports": [
     "udp:51820"
   ],

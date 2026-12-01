@@ -208,6 +208,39 @@ def detect_local_ips() -> set[str]:
     return ips
 
 
+def detect_local_lan_subnets() -> set[str]:
+    """
+    Auto-detect directly connected LAN subnets from OS NIC IPv4/netmask pairs
+    (e.g., 192.168.0.0/24, 10.0.0.0/24, or custom router LAN 124.58.110.0/24)
+    plus standard RFC1918 private & link-local ranges.
+    """
+    import ipaddress
+
+    subnets: set[str] = {
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+        "169.254.0.0/16",
+    }
+    try:
+        import psutil
+        for addrs in psutil.net_if_addrs().values():
+            for addr in addrs:
+                if addr.family != socket.AF_INET or not addr.address or not addr.netmask:
+                    continue
+                try:
+                    iface_obj = ipaddress.IPv4Interface(f"{addr.address}/{addr.netmask}")
+                    net = iface_obj.network
+                    if iface_obj.ip.is_loopback or net.prefixlen < 16 or net.prefixlen >= 31:
+                        continue
+                    subnets.add(str(net))
+                except ValueError:
+                    continue
+    except Exception:
+        pass
+    return subnets
+
+
 def detect_ssh_client_ips() -> set[str]:
     """Detect active SSH administrator IPs (works even under `sudo` when env vars are stripped)."""
     ips: set[str] = set()
@@ -650,6 +683,7 @@ class IPSDaemon:
         inbound_only: bool = True,
         whitelist_docker: bool = True,
         whitelist_private: bool = False,
+        auto_whitelist_lan: bool = False,
         ignore_ports: list[str] | None = None,
         hybrid_enabled: bool = True,
         portscan_ports: int = 15,
@@ -670,10 +704,14 @@ class IPSDaemon:
         ssh_ips = detect_ssh_client_ips()
         infra_ips = detect_gateway_and_dns_ips()
         auto_wl = set(local_ips) | set(ssh_ips) | set(infra_ips)
+        detected_lan_subnets: set[str] = set()
         if whitelist_docker:
             auto_wl.add("172.16.0.0/12")
         if whitelist_private:
             auto_wl.update({"10.0.0.0/8", "192.168.0.0/16", "172.16.0.0/12"})
+        if auto_whitelist_lan:
+            detected_lan_subnets = detect_local_lan_subnets()
+            auto_wl.update(detected_lan_subnets)
         self.firewall.add_whitelist(auto_wl)
 
         behavior = (
@@ -708,6 +746,8 @@ class IPSDaemon:
             print(f"[IPS Live] Safety Cap: ALL blocks capped to TTL <= {self.firewall.max_ttl_override}s")
         if self.firewall.use_docker_user:
             print("[IPS Live] Docker Integration: Mirroring rules into DOCKER-USER chain")
+        if auto_whitelist_lan:
+            print(f"[IPS Live] Auto-Whitelisted LAN/Private Subnets: {sorted(detected_lan_subnets)}")
         print(f"[IPS Live] Auto-Protected SSH IPs: {sorted(ssh_ips) or ['NONE DETECTED - pass --whitelist <YOUR_IP>!']}")
         print(f"[IPS Live] Protected Whitelist ({len(self.firewall.whitelist)} entries): {sorted(self.firewall.whitelist)}")
         print("=" * 78, flush=True)
@@ -728,7 +768,7 @@ class IPSDaemon:
             if st.total_packets < min_packets:
                 stats["min_pkt_skipped"] += 1
                 return
-            if inbound_only and st.src_ip in local_ips:
+            if inbound_only and (st.src_ip in local_ips or st.dst_ip not in local_ips):
                 stats["outbound_skipped"] += 1
                 return
             stats["flows_inspected"] += 1
@@ -774,7 +814,7 @@ class IPSDaemon:
         def handle_packet(pkt):
             stats["packets"] += 1
             if behavior is not None:
-                h_evt = behavior.inspect_scapy_packet(pkt, local_ips)
+                h_evt = behavior.inspect_scapy_packet(pkt, local_ips, inbound_only=inbound_only)
                 if h_evt is not None:
                     h_res = self.trigger_hybrid_alert(h_evt, write_analysis_log=True)
                     stats["hybrid_alerts"] += 1
@@ -846,6 +886,7 @@ def main():
     parser.add_argument("--whitelist", default="", help="Comma-separated IPs or CIDRs to never block")
     parser.add_argument("--ignore-ports", default="", help="Kernel BPF port exclusions (e.g. udp:51820,tcp:5201)")
     parser.add_argument("--whitelist-private", action="store_true", help="Also whitelist RFC1918 private ranges (10/8, 172.16/12, 192.168/16)")
+    parser.add_argument("--auto-whitelist-lan", action=argparse.BooleanOptionalAction, default=False, help="Auto-detect & whitelist connected LAN subnet(s) and RFC1918 private ranges")
     parser.add_argument("--no-whitelist-docker", action="store_true", help="Do not auto-whitelist Docker 172.16.0.0/12 range")
     parser.add_argument("--inspect-outbound", action="store_true", help="Inspect outbound flows initiated by this host too")
     parser.add_argument("--portscan-ttl", type=int, default=None, help="Override PortScan TEMP_DROP TTL seconds (default: 300)")
@@ -909,6 +950,7 @@ def main():
                 inbound_only=(not args.inspect_outbound),
                 whitelist_docker=(not args.no_whitelist_docker),
                 whitelist_private=args.whitelist_private,
+                auto_whitelist_lan=args.auto_whitelist_lan,
                 ignore_ports=ignore_ports,
                 hybrid_enabled=(not args.no_hybrid),
                 portscan_ports=args.portscan_ports,

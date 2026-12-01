@@ -210,13 +210,15 @@ class CrossFlowAnalyzer:
                         }
         return None
 
-    def inspect_scapy_packet(self, pkt, local_ips: set[str]) -> dict | None:
+    def inspect_scapy_packet(self, pkt, local_ips: set[str], inbound_only: bool = True) -> dict | None:
         from scapy.layers.inet import IP, TCP, UDP
 
         if not pkt.haslayer(IP):
             return None
         ip = pkt[IP]
         if ip.src in local_ips:
+            return None
+        if inbound_only and ip.dst not in local_ips:
             return None
         ts = float(getattr(pkt, "time", time.time()))
         if pkt.haslayer(TCP):

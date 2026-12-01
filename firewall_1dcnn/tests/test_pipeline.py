@@ -16,7 +16,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 import config
 from src.behavior_analyzer import CrossFlowAnalyzer, build_bpf_filter
-from src.daemon import AnalysisLogger, InferenceEngine
+from src.daemon import AnalysisLogger, InferenceEngine, detect_local_lan_subnets
 from src.database import FirewallDatabase
 from src.firewall_controller import FirewallController
 from src.flow_extractor import FlowTable
@@ -180,7 +180,16 @@ def test_behavior_analyzer_and_bpf():
             udp_evt = evt
             break
     assert udp_evt is not None and udp_evt["predicted_class"] == "DDoS" and "udp_flood" in udp_evt["reason"]
-    print("[PASS] CrossFlowAnalyzer (PortScan, BruteForce, DoS, DNS-Amp DDoS, UDP Flood) & Safe BPF")
+
+    # LAN multicast/broadcast (dst not in local_ips, e.g. mDNS 224.0.0.251 / SSDP 239.255.255.250 / .255) must be ignored
+    from scapy.layers.inet import IP, UDP
+    local_ips = {"124.58.110.118", "127.0.0.1"}
+    for dst_bcast in ("224.0.0.251", "239.255.255.250", "124.58.110.255"):
+        for i in range(30):
+            pkt = IP(src="124.58.110.1", dst=dst_bcast) / UDP(sport=5353, dport=53)
+            pkt.time = 800.0 + i * 0.01
+            assert analyzer.inspect_scapy_packet(pkt, local_ips, inbound_only=True) is None
+    print("[PASS] CrossFlowAnalyzer (PortScan, BruteForce, DoS, DNS-Amp DDoS, UDP Flood, LAN Multicast/Broadcast filter) & Safe BPF")
 
 
 def test_analysis_logger():
@@ -266,18 +275,22 @@ def test_dashboard_runtime_binding():
 
 
 def test_firewall_policies_and_vps_safeguards():
+    lan_nets = detect_local_lan_subnets()
+    assert {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"}.issubset(lan_nets)
+
     with tempfile.TemporaryDirectory() as tmpdir:
         db = FirewallDatabase(Path(tmpdir) / "test.db")
         fw = FirewallController(
             db,
             dry_run=True,
-            whitelist={"172.16.0.0/12", "198.51.100.250"},
+            whitelist={"172.16.0.0/12", "198.51.100.250", "124.58.110.0/24"},
             portscan_ttl_override=2,
             confidence_threshold=0.80,
         )
         try:
             assert fw.apply_policy("127.0.0.1", "DDoS", 0.99)["action"] == "WHITELISTED"
             assert fw.apply_policy("172.17.0.5", "DDoS", 0.99)["action"] == "WHITELISTED"
+            assert fw.apply_policy("124.58.110.46", "DDoS", 0.99)["action"] == "WHITELISTED"
             assert fw.apply_policy("198.51.100.250", "DoS", 0.99)["action"] == "WHITELISTED"
             assert fw.apply_policy("1.2.3.4; rm -rf /", "DDoS", 0.99)["action"] == "INVALID_IP"
             assert fw.apply_policy("203.0.113.5", "DDoS", 0.72)["action"] == "MONITOR_LOW_CONF"
