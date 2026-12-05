@@ -67,7 +67,7 @@ ExecStart=${PYTHON_BIN} ${APP_DIR}/src/daemon.py --config ${CFG_PATH} --with-das
 Restart=on-failure
 RestartSec=5
 KillSignal=SIGINT
-TimeoutStopSec=15
+TimeoutStopSec=30
 Nice=5
 MemoryMax=450M
 Environment=PYTHONUNBUFFERED=1

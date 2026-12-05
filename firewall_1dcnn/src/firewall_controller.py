@@ -38,6 +38,8 @@ class FirewallController:
         confidence_threshold: float = config.CONFIDENCE_THRESHOLD,
         max_ttl_override: int | None = None,
         also_docker_user: bool = False,
+        ttl_escalation: bool = True,
+        escalated_max_ttl: int = 3600,
     ):
         self.db = db
         self.is_linux = platform.system().lower() == "linux"
@@ -60,6 +62,8 @@ class FirewallController:
         self.confidence_threshold = float(confidence_threshold)
         self.portscan_ttl_override = portscan_ttl_override
         self.max_ttl_override = max_ttl_override
+        self.ttl_escalation = bool(ttl_escalation)
+        self.escalated_max_ttl = int(escalated_max_ttl) if escalated_max_ttl else 3600
 
         self.whitelist: set[str] = set()
         self._whitelist_networks: list[IPNetwork] = []
@@ -73,10 +77,69 @@ class FirewallController:
 
         self._active_blocks: dict[str, dict] = {}
         self._managed_ips: set[str] = set()
+        self._offense_counts: dict[str, int] = {}
+        self._kernel_drop_cache: dict[tuple[str, str], set[str]] = {}
         self._lock = threading.Lock()
+        self._seed_kernel_drop_cache()
         self._stop_event = threading.Event()
         self._ttl_thread = threading.Thread(target=self._ttl_reaper_loop, daemon=True)
         self._ttl_thread.start()
+
+    def _seed_kernel_drop_cache(self) -> None:
+        """Read existing DROP rules once at startup so new blocks skip redundant `iptables -C` forks."""
+        if self.dry_run:
+            return
+        pairs = []
+        if self.has_iptables:
+            pairs.append(("iptables", "INPUT"))
+            if self.use_docker_user:
+                pairs.append(("iptables", "DOCKER-USER"))
+        if self.has_ip6tables:
+            pairs.append(("ip6tables", "INPUT"))
+        for tool, chain in pairs:
+            cached: set[str] = set()
+            try:
+                res = subprocess.run([tool, "-S", chain], capture_output=True, text=True, timeout=3, check=False)
+                if res.returncode == 0:
+                    for line in res.stdout.splitlines():
+                        parts = line.split()
+                        if "-s" in parts and "-j" in parts:
+                            try:
+                                s_idx = parts.index("-s")
+                                j_idx = parts.index("-j")
+                                if parts[j_idx + 1] == "DROP":
+                                    ip_token = parts[s_idx + 1].split("/")[0]
+                                    cached.add(str(ipaddress.ip_address(ip_token)))
+                            except Exception:
+                                continue
+            except Exception:
+                pass
+            self._kernel_drop_cache[(tool, chain)] = cached
+
+    def is_actively_blocked(self, src_ip: str) -> bool:
+        """O(1) lock-free memory check whether src_ip currently has an active block."""
+        meta = self._active_blocks.get(src_ip)
+        if meta is None:
+            return False
+        exp = meta.get("expires_at")
+        if exp is not None and time.time() >= exp:
+            return False
+        return True
+
+    def _compute_escalated_ttl(self, clean_ip: str, base_ttl: int | None) -> tuple[int | None, int]:
+        """Increment repeat-offense count and compute progressive TTL (120s -> 600s -> escalated_max_ttl)."""
+        if len(self._offense_counts) >= 50_000 and clean_ip not in self._offense_counts:
+            self._offense_counts.pop(next(iter(self._offense_counts)), None)
+        count = self._offense_counts.get(clean_ip, 0) + 1
+        self._offense_counts[clean_ip] = count
+        if base_ttl is None or not self.ttl_escalation:
+            return base_ttl, count
+        cap = max(base_ttl, self.escalated_max_ttl)
+        if count <= 2:
+            return base_ttl, count
+        if count == 3:
+            return max(base_ttl, min(600, cap)), count
+        return cap, count
 
     def add_whitelist(self, entries: Iterable[str]) -> None:
         for raw in entries:
@@ -162,11 +225,14 @@ class FirewallController:
         logs = []
         all_ok = True
         for chain in self._target_chains(ip_obj):
-            if not self.dry_run and self._rule_exists(tool, chain, ip_str):
+            cache_set = self._kernel_drop_cache.setdefault((tool, chain), set())
+            if not self.dry_run and ip_str in cache_set:
                 logs.append(f"{tool} -I {chain} -s {ip_str} -j DROP (already active)")
                 continue
             ok, msg = self._run_tool(tool, ["-I", chain, "-s", ip_str, "-j", "DROP"])
             all_ok = all_ok and ok
+            if ok and not self.dry_run:
+                cache_set.add(ip_str)
             logs.append(msg)
         return all_ok, " && ".join(logs)
 
@@ -201,6 +267,7 @@ class FirewallController:
                 logs.append(f"{tool} -D {chain} -s {ip_str} -j DROP (removed={removed})")
             else:
                 logs.append(f"{tool} -D {chain} -s {ip_str} -j DROP (not present)")
+            self._kernel_drop_cache.get((tool, chain), set()).discard(ip_str)
         return all_ok, " && ".join(logs)
 
     def apply_policy(self, src_ip: str, attack_type: str, confidence: float) -> dict:
@@ -257,18 +324,26 @@ class FirewallController:
                 self._active_blocks.pop(clean_ip, None)
                 existing = None
 
-            if existing and existing["policy"] == "PERM_DROP":
-                tool = "ip6tables" if ip_obj.version == 6 else "iptables"
-                if not self.dry_run and not self._rule_exists(tool, "INPUT", clean_ip):
-                    self._insert_drop_rule(ip_obj)
-                return {
-                    "blocked": True,
-                    "already_blocked": True,
-                    "action": "PERM_DROP",
-                    "severity": severity,
-                    "cmd": f"{tool} -I INPUT -s {clean_ip} -j DROP (already active)",
-                    "block_ms": round((time.perf_counter() - t0) * 1000.0, 4),
-                }
+            now_epoch = time.time()
+            if existing is not None:
+                exp = existing.get("expires_at")
+                still_active = (exp is None) or (now_epoch < exp)
+                if still_active:
+                    tool = "ip6tables" if ip_obj.version == 6 else "iptables"
+                    return {
+                        "blocked": True,
+                        "already_blocked": True,
+                        "action": existing["policy"],
+                        "severity": severity,
+                        "ttl_seconds": int(max(exp - now_epoch, 0)) if exp is not None else None,
+                        "cmd": f"{tool} -I INPUT -s {clean_ip} -j DROP (already active)",
+                        "block_ms": round((time.perf_counter() - t0) * 1000.0, 4),
+                    }
+                self._active_blocks.pop(clean_ip, None)
+
+            offense_count = 1
+            if action == "TEMP_DROP" and ttl:
+                ttl, offense_count = self._compute_escalated_ttl(clean_ip, int(ttl))
 
             ok, cmd_log = self._insert_drop_rule(ip_obj)
             expires_epoch = (time.time() + ttl) if (action == "TEMP_DROP" and ttl) else None
@@ -278,6 +353,7 @@ class FirewallController:
                     "attack_type": attack_type,
                     "expires_at": expires_epoch,
                     "confidence": confidence,
+                    "offense_count": offense_count,
                 }
                 self._managed_ips.add(clean_ip)
 
@@ -296,6 +372,7 @@ class FirewallController:
             "action": action if ok else "BLOCK_FAILED",
             "severity": severity,
             "ttl_seconds": ttl,
+            "offense_count": offense_count,
             "cmd": cmd_log,
             "block_ms": round((time.perf_counter() - t0) * 1000.0, 4),
         }

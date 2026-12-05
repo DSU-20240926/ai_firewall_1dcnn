@@ -7,7 +7,7 @@
   "flow_timeout": 3.0,
   "min_packets": 2,
   "whitelist": [],
-  "auto_whitelist_lan": true,
+  "auto_whitelist_lan": false,
   "ignore_ports": [
     "udp:51820"
   ],
@@ -16,6 +16,8 @@
   "inspect_outbound": false,
   "portscan_ttl": 300,
   "max_ttl": 120,
+  "ttl_escalation": true,
+  "escalated_max_ttl": 3600,
   "live_iptables": true,
   "docker_user": false,
   "cleanup_on_exit": true,

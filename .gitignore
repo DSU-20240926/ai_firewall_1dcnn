@@ -3,6 +3,7 @@
 __pycache__/
 음성녹음/
 hwp/
+tests/
 
 # 대용량 가상환경·포터블 파이썬·데이터·로컬 DB (필수 제외)
 firewall_1dcnn/.venv/

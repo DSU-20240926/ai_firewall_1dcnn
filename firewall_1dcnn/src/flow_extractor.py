@@ -85,6 +85,23 @@ class BiFlowState:
     def total_packets(self) -> int:
         return len(self.all_lengths)
 
+    def is_tcp_teardown_fragment(self) -> bool:
+        """
+        Detect pure idle Keep-Alive teardown / post-timeout ACK/FIN/RST fragments
+        (TCP, no SYN flag seen, <= 3 packets, and contains FIN/RST or zero payload).
+        Prevents false 1D-CNN DoS alerts when an established HTTP/SSH keep-alive
+        socket flushes after flow_timeout and later sends 2 trailing FIN/ACK packets.
+        """
+        if int(self.protocol) != 6:
+            return False
+        if self.flags.get("SYN", 0) > 0:
+            return False
+        if self.total_packets > 3:
+            return False
+        has_fin_or_rst = (self.flags.get("FIN", 0) > 0) or (self.flags.get("RST", 0) > 0)
+        zero_payload = sum(self.all_lengths) <= 0.0
+        return has_fin_or_rst or zero_payload
+
     def to_feature_dict(self) -> dict[str, float]:
         fwd_tot, fwd_mean, fwd_std, fwd_min, fwd_max = _safe_stats(self.fwd_lengths)
         bwd_tot, bwd_mean, bwd_std, bwd_min, bwd_max = _safe_stats(self.bwd_lengths)

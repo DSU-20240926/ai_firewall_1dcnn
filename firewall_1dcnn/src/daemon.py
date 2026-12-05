@@ -14,7 +14,9 @@ Supports:
 
 import argparse
 from datetime import datetime
+import gc
 import json
+import logging
 import os
 import platform
 import random
@@ -27,6 +29,9 @@ import threading
 import time
 import warnings
 from pathlib import Path
+
+# Suppress noisy Scapy protocol dissection warnings (e.g., malformed ISAKMP 500/UDP)
+logging.getLogger("scapy.runtime").setLevel(logging.ERROR)
 
 import numpy as np
 import onnxruntime as ort
@@ -126,8 +131,10 @@ class AnalysisLogger:
         return self.log_dir / f"ips_events_{day}.jsonl"
 
     def log_event(self, record: dict, is_alert: bool = False) -> None:
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
-        payload = {"ts": now_str, **record}
+        now_local = datetime.now().astimezone()
+        now_str = now_local.strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+        now_iso = now_local.isoformat(timespec="milliseconds")
+        payload = {"ts": now_str, "ts_iso": now_iso, **record}
         line = json.dumps(payload, ensure_ascii=False)
         with self._lock:
             ev_path = self.current_events_path()
@@ -210,18 +217,16 @@ def detect_local_ips() -> set[str]:
 
 def detect_local_lan_subnets() -> set[str]:
     """
-    Auto-detect directly connected LAN subnets from OS NIC IPv4/netmask pairs
+    Auto-detect ONLY directly connected LAN subnets from actual OS NIC IPv4/netmask pairs
     (e.g., 192.168.0.0/24, 10.0.0.0/24, or custom router LAN 124.58.110.0/24)
-    plus standard RFC1918 private & link-local ranges.
+    plus link-local 169.254.0.0/16.
+    Does NOT blindly inject unrelated RFC1918 ranges (prevents bogon/neighbor-VM bypass
+    such as 192.168.x.x on a single-NIC public cloud VPS). Use `--whitelist-private` if
+    all RFC1918 ranges are explicitly desired.
     """
     import ipaddress
 
-    subnets: set[str] = {
-        "10.0.0.0/8",
-        "172.16.0.0/12",
-        "192.168.0.0/16",
-        "169.254.0.0/16",
-    }
+    subnets: set[str] = {"169.254.0.0/16"}
     try:
         import psutil
         for addrs in psutil.net_if_addrs().values():
@@ -424,6 +429,8 @@ class IPSDaemon:
         whitelist: set[str] | list[str] | None = None,
         max_ttl: int | None = None,
         also_docker_user: bool = False,
+        ttl_escalation: bool = True,
+        escalated_max_ttl: int = 3600,
         log_dir: Path | None = None,
         record_benign: bool = False,
     ):
@@ -438,6 +445,8 @@ class IPSDaemon:
             confidence_threshold=self.threshold,
             max_ttl_override=max_ttl,
             also_docker_user=also_docker_user,
+            ttl_escalation=ttl_escalation,
+            escalated_max_ttl=escalated_max_ttl,
         )
         self.analysis_logger = AnalysisLogger(log_dir=log_dir, record_benign_vectors=record_benign)
         self._dash_server = None
@@ -460,7 +469,7 @@ class IPSDaemon:
             dash_mod.app,
             host=host,
             port=int(port),
-            log_level="warning",
+            log_level="error",
             access_log=False,
         )
         server = uvicorn.Server(uv_cfg)
@@ -514,11 +523,13 @@ class IPSDaemon:
             }
 
         total_ms = (time.perf_counter() - t_start) * 1000.0
-        self.db.log_event(
-            src_ip=src_ip, dst_ip=dst_ip, dst_port=dst_port, protocol=protocol,
-            predicted_class=pred_cls, confidence=conf, action=fw_res["action"],
-            severity=fw_res["severity"], inference_ms=inf_ms, total_latency_ms=total_ms,
-        )
+        already_blocked = bool(fw_res.get("already_blocked", False))
+        if not already_blocked:
+            self.db.log_event(
+                src_ip=src_ip, dst_ip=dst_ip, dst_port=dst_port, protocol=protocol,
+                predicted_class=pred_cls, confidence=conf, action=fw_res["action"],
+                severity=fw_res["severity"], inference_ms=inf_ms, total_latency_ms=total_ms,
+            )
         result = {
             "engine": "1D-CNN",
             "src_ip": src_ip, "dst_ip": dst_ip, "dst_port": int(dst_port),
@@ -526,10 +537,12 @@ class IPSDaemon:
             "predicted_class": pred_cls, "confidence": round(conf, 4),
             "top2_class": top2_cls, "top2_conf": round(top2_conf, 4),
             "action": fw_res["action"], "severity": fw_res["severity"],
+            "already_blocked": already_blocked,
+            "ttl_seconds": fw_res.get("ttl_seconds"),
             "cmd": fw_res.get("cmd", ""), "inference_ms": round(inf_ms, 4),
             "total_latency_ms": round(total_ms, 4),
         }
-        if write_analysis_log:
+        if write_analysis_log and not already_blocked:
             is_alert = fw_res["action"] in ("TEMP_DROP", "PERM_DROP", "WHITELISTED")
             self.analysis_logger.log_event(result, is_alert=is_alert)
             # Record both high-confidence BENIGN flows AND whitelisted admin hard-negatives
@@ -548,21 +561,25 @@ class IPSDaemon:
 
         fw_res = self.firewall.apply_policy(src_ip, pred_cls, conf)
         total_ms = (time.perf_counter() - t_start) * 1000.0
-        self.db.log_event(
-            src_ip=src_ip, dst_ip=dst_ip, dst_port=dst_port, protocol=protocol,
-            predicted_class=pred_cls, confidence=conf, action=fw_res["action"],
-            severity=fw_res["severity"], inference_ms=0.02, total_latency_ms=total_ms,
-        )
+        already_blocked = bool(fw_res.get("already_blocked", False))
+        if not already_blocked:
+            self.db.log_event(
+                src_ip=src_ip, dst_ip=dst_ip, dst_port=dst_port, protocol=protocol,
+                predicted_class=pred_cls, confidence=conf, action=fw_res["action"],
+                severity=fw_res["severity"], inference_ms=0.02, total_latency_ms=total_ms,
+            )
         result = {
             "engine": "HYBRID",
             "src_ip": src_ip, "dst_ip": dst_ip, "dst_port": dst_port,
             "protocol": protocol, "pkts": 0,
             "predicted_class": pred_cls, "confidence": round(conf, 4),
             "action": fw_res["action"], "severity": fw_res["severity"],
+            "already_blocked": already_blocked,
+            "ttl_seconds": fw_res.get("ttl_seconds"),
             "cmd": fw_res.get("cmd", ""), "reason": event.get("reason", ""),
             "inference_ms": 0.02, "total_latency_ms": round(total_ms, 4),
         }
-        if write_analysis_log:
+        if write_analysis_log and not already_blocked:
             self.analysis_logger.log_event(result, is_alert=True)
         return result
 
@@ -693,7 +710,8 @@ class IPSDaemon:
         udp_flood_pkts: int = 200,
         verbose: bool = False,
     ) -> None:
-        from scapy.all import sniff
+        from scapy.all import AsyncSniffer
+        from scapy.layers.inet import IP as ScapyIP
 
         if iface is None and platform.system().lower() == "linux":
             iface = detect_default_linux_iface()
@@ -743,7 +761,13 @@ class IPSDaemon:
         if self.analysis_logger.record_benign_vectors:
             print(f"[IPS Live] Recording Benign 52-d Vectors -> {self.analysis_logger.benign_vec_path}")
         if self.firewall.max_ttl_override:
-            print(f"[IPS Live] Safety Cap: ALL blocks capped to TTL <= {self.firewall.max_ttl_override}s")
+            if self.firewall.ttl_escalation:
+                print(
+                    f"[IPS Live] Safety Cap & TTL Escalation: base<={self.firewall.max_ttl_override}s "
+                    f"-> 3rd: 600s -> 4th+: {max(self.firewall.max_ttl_override, self.firewall.escalated_max_ttl)}s"
+                )
+            else:
+                print(f"[IPS Live] Safety Cap: ALL blocks capped to TTL <= {self.firewall.max_ttl_override}s")
         if self.firewall.use_docker_user:
             print("[IPS Live] Docker Integration: Mirroring rules into DOCKER-USER chain")
         if auto_whitelist_lan:
@@ -762,6 +786,8 @@ class IPSDaemon:
             "hybrid_alerts": 0,
             "outbound_skipped": 0,
             "min_pkt_skipped": 0,
+            "dropped_while_blocked": 0,
+            "teardown_skipped": 0,
         }
 
         def process_completed_flow(st: BiFlowState, vec: np.ndarray) -> None:
@@ -771,18 +797,28 @@ class IPSDaemon:
             if inbound_only and (st.src_ip in local_ips or st.dst_ip not in local_ips):
                 stats["outbound_skipped"] += 1
                 return
+            if self.firewall.is_actively_blocked(st.src_ip):
+                stats["dropped_while_blocked"] += 1
+                return
+            if st.is_tcp_teardown_fragment():
+                stats["teardown_skipped"] += 1
+                return
             stats["flows_inspected"] += 1
             proto_name = _proto_label(st.protocol)
             res = self.inspect_flow(
                 vec, st.src_ip, st.dst_ip, st.dst_port,
                 protocol=proto_name, pkts=st.total_packets, write_analysis_log=True,
             )
+            if res.get("already_blocked"):
+                stats["dropped_while_blocked"] += 1
+                return
             if res["action"] in ("TEMP_DROP", "PERM_DROP", "WHITELISTED"):
                 stats["ai_alerts"] += 1
+                ttl_tag = f" [TTL={res['ttl_seconds']}s]" if res.get("ttl_seconds") else ""
                 print(
                     f"  [ALERT][1D-CNN] {res['predicted_class']} ({res['confidence']*100:.1f}%) "
                     f"{res['src_ip']} -> {res['dst_ip']}:{res['dst_port']} ({proto_name}, pkts={st.total_packets}) "
-                    f"| {res['action']} | {res['cmd']} ({res['total_latency_ms']:.2f}ms)",
+                    f"| {res['action']}{ttl_tag} | {res['cmd']} ({res['total_latency_ms']:.2f}ms)",
                     flush=True,
                 )
             elif verbose:
@@ -794,65 +830,100 @@ class IPSDaemon:
                 )
 
         def periodic_flusher() -> None:
+            last_gc = time.time()
             while not stop_event.wait(timeout=1.0):
                 try:
                     for st, vec in flow_table.flush_expired():
+                        if stop_event.is_set():
+                            break
                         process_completed_flow(st, vec)
+                    now_t = time.time()
+                    if (now_t - last_gc) >= 300.0:
+                        gc.collect()
+                        last_gc = now_t
                 except Exception as exc:
                     print(f"  [WARN] Periodic flush error: {exc}", flush=True)
 
         flusher_thread = threading.Thread(target=periodic_flusher, daemon=True)
         flusher_thread.start()
 
-        prev_sigterm = None
-        if hasattr(signal, "SIGTERM") and threading.current_thread() is threading.main_thread():
-            def _handle_sigterm(signum, frame):
+        prev_handlers: dict[int, object] = {}
+        if threading.current_thread() is threading.main_thread():
+            def _handle_shutdown_signal(signum, frame):
                 stop_event.set()
-                raise KeyboardInterrupt()
-            prev_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+            for sig_name in ("SIGINT", "SIGTERM"):
+                sig = getattr(signal, sig_name, None)
+                if sig is not None:
+                    prev_handlers[sig] = signal.signal(sig, _handle_shutdown_signal)
 
         def handle_packet(pkt):
+            if stop_event.is_set():
+                return
             stats["packets"] += 1
+            if pkt.haslayer(ScapyIP):
+                pkt_src = pkt[ScapyIP].src
+                if self.firewall.is_actively_blocked(pkt_src):
+                    stats["dropped_while_blocked"] += 1
+                    return
+
             if behavior is not None:
                 h_evt = behavior.inspect_scapy_packet(pkt, local_ips, inbound_only=inbound_only)
                 if h_evt is not None:
                     h_res = self.trigger_hybrid_alert(h_evt, write_analysis_log=True)
+                    if h_res.get("already_blocked"):
+                        stats["dropped_while_blocked"] += 1
+                        return
                     stats["hybrid_alerts"] += 1
+                    ttl_tag = f" [TTL={h_res['ttl_seconds']}s]" if h_res.get("ttl_seconds") else ""
                     print(
                         f"  [ALERT][HYBRID] {h_res['predicted_class']} ({h_res['confidence']*100:.1f}%, {h_res['reason']}) "
                         f"{h_res['src_ip']} -> {h_res['dst_ip']}:{h_res['dst_port']} ({h_res['protocol']}) "
-                        f"| {h_res['action']} | {h_res['cmd']} ({h_res['total_latency_ms']:.2f}ms)",
+                        f"| {h_res['action']}{ttl_tag} | {h_res['cmd']} ({h_res['total_latency_ms']:.2f}ms)",
                         flush=True,
                     )
+                    return
 
             ready = flow_table.ingest_scapy_packet(pkt)
             if ready:
                 process_completed_flow(*ready)
 
+        sniffer = AsyncSniffer(
+            iface=iface,
+            filter=bpf_filter,
+            prn=handle_packet,
+            store=False,
+            promisc=False,
+        )
+        sniffer.start()
         try:
-            sniff(
-                iface=iface,
-                filter=bpf_filter,
-                prn=handle_packet,
-                store=False,
-                promisc=False,
-                timeout=duration_sec if duration_sec > 0 else None,
-                stop_filter=lambda _: stop_event.is_set(),
-            )
+            while not stop_event.wait(timeout=0.5):
+                if duration_sec > 0 and (time.time() - start_ts) >= duration_sec:
+                    stop_event.set()
+                    break
         except KeyboardInterrupt:
-            print("\n[IPS Live] Shutdown signal received, flushing remaining flows...", flush=True)
+            stop_event.set()
         finally:
             stop_event.set()
-            flusher_thread.join(timeout=2.5)
-            if prev_sigterm is not None:
-                signal.signal(signal.SIGTERM, prev_sigterm)
-            for st, vec in flow_table.flush_expired(now=time.time() + flow_timeout + 10.0):
-                process_completed_flow(st, vec)
+            print("\n[IPS Live] Shutdown signal received, stopping sniffer cleanly...", flush=True)
+            try:
+                if getattr(sniffer, "running", False):
+                    sniffer.stop(join=False)
+                if getattr(sniffer, "thread", None) is not None:
+                    sniffer.thread.join(timeout=2.0)
+            except Exception:
+                pass
+            flusher_thread.join(timeout=2.0)
+            for sig, prev in prev_handlers.items():
+                try:
+                    signal.signal(sig, prev)
+                except Exception:
+                    pass
             print(
                 f"[IPS Live] Stopped after {time.time() - start_ts:.1f}s | "
                 f"Packets: {stats['packets']:,} | Flows: {stats['flows_inspected']:,} | "
                 f"Alerts (1D-CNN={stats['ai_alerts']}, Hybrid={stats['hybrid_alerts']}) | "
-                f"Skipped (out={stats['outbound_skipped']}, <min_pkts={stats['min_pkt_skipped']})",
+                f"Skipped (out={stats['outbound_skipped']}, <min_pkts={stats['min_pkt_skipped']}, "
+                f"blocked={stats['dropped_while_blocked']}, teardown={stats['teardown_skipped']})",
                 flush=True,
             )
 
@@ -886,11 +957,13 @@ def main():
     parser.add_argument("--whitelist", default="", help="Comma-separated IPs or CIDRs to never block")
     parser.add_argument("--ignore-ports", default="", help="Kernel BPF port exclusions (e.g. udp:51820,tcp:5201)")
     parser.add_argument("--whitelist-private", action="store_true", help="Also whitelist RFC1918 private ranges (10/8, 172.16/12, 192.168/16)")
-    parser.add_argument("--auto-whitelist-lan", action=argparse.BooleanOptionalAction, default=False, help="Auto-detect & whitelist connected LAN subnet(s) and RFC1918 private ranges")
+    parser.add_argument("--auto-whitelist-lan", action=argparse.BooleanOptionalAction, default=False, help="Auto-detect & whitelist directly connected NIC LAN subnet(s) (use true on private LAN/WSL, false on public VPS)")
     parser.add_argument("--no-whitelist-docker", action="store_true", help="Do not auto-whitelist Docker 172.16.0.0/12 range")
     parser.add_argument("--inspect-outbound", action="store_true", help="Inspect outbound flows initiated by this host too")
     parser.add_argument("--portscan-ttl", type=int, default=None, help="Override PortScan TEMP_DROP TTL seconds (default: 300)")
     parser.add_argument("--max-ttl", type=int, default=None, help="Safety cap: convert all blocks to TEMP_DROP <= N seconds")
+    parser.add_argument("--ttl-escalation", action=argparse.BooleanOptionalAction, default=True, help="Progressively escalate TTL for repeat offenders (base -> 600s -> escalated_max_ttl)")
+    parser.add_argument("--escalated-max-ttl", type=int, default=3600, help="Maximum TTL cap when ttl_escalation is enabled (default: 3600s)")
     parser.add_argument("--live-iptables", action="store_true", help="Enable REAL Linux iptables blocking (requires root)")
     parser.add_argument("--docker-user", action="store_true", help="Mirror iptables rules into Docker DOCKER-USER chain if present")
     parser.add_argument("--cleanup-on-exit", action="store_true", help="Remove all iptables rules added by this session on exit")
@@ -928,6 +1001,8 @@ def main():
         whitelist=extra_wl,
         max_ttl=args.max_ttl,
         also_docker_user=args.docker_user,
+        ttl_escalation=args.ttl_escalation,
+        escalated_max_ttl=args.escalated_max_ttl,
         log_dir=Path(args.log_dir) if args.log_dir else None,
         record_benign=args.record_benign,
     )

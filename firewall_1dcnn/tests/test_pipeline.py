@@ -104,7 +104,25 @@ def test_flow_extractor():
         pkt.time = 3000.0 + port
         ft.ingest_scapy_packet(pkt)
     assert len(ft.flows) <= 2
-    print("[PASS] Bidirectional Scapy FlowTable (CICFlowMeter parity, Padding fix, OOM cap)")
+
+    # v2 Fix #3: Idle Keep-Alive TCP ACK -> FIN/ACK teardown fragment filter (Cloudflare / SSH FP prevention)
+    ft_td = FlowTable(selected_features=sample_feats, max_pkts_per_flush=10)
+    td1 = IP(src="172.71.202.128", dst="10.0.0.5", len=40) / TCP(sport=44100, dport=80, flags="A", dataofs=5)
+    td2 = IP(src="10.0.0.5", dst="172.71.202.128", len=40) / TCP(sport=80, dport=44100, flags="FA", dataofs=5)
+    td1.time, td2.time = 4000.0, 4000.01
+    assert ft_td.ingest_scapy_packet(td1) is None
+    res_td = ft_td.ingest_scapy_packet(td2)
+    assert res_td is not None and res_td[0].is_tcp_teardown_fragment() is True
+
+    # Real 2-packet SYN -> RST/ACK scan MUST NOT be treated as a teardown fragment
+    syn1 = IP(src="194.180.49.71", dst="10.0.0.5", len=40) / TCP(sport=55000, dport=8080, flags="S", dataofs=5)
+    syn2 = IP(src="10.0.0.5", dst="194.180.49.71", len=40) / TCP(sport=8080, dport=55000, flags="RA", dataofs=5)
+    syn1.time, syn2.time = 4100.0, 4100.005
+    assert ft_td.ingest_scapy_packet(syn1) is None
+    res_syn = ft_td.ingest_scapy_packet(syn2)
+    assert res_syn is not None and res_syn[0].is_tcp_teardown_fragment() is False
+
+    print("[PASS] Bidirectional Scapy FlowTable (CICFlowMeter parity, Padding fix, OOM cap, Keep-Alive teardown filter)")
 
 
 def test_behavior_analyzer_and_bpf():
@@ -216,10 +234,12 @@ def test_analysis_logger():
         events_lines = logger.current_events_path().read_text(encoding="utf-8").splitlines()
         alert_lines = logger.alerts_log_path.read_text(encoding="utf-8").splitlines()
         benign_lines = logger.benign_vec_path.read_text(encoding="utf-8").splitlines()
-        assert len(events_lines) == 1 and json.loads(events_lines[0])["predicted_class"] == "DDoS"
+        ev_obj = json.loads(events_lines[0])
+        assert len(events_lines) == 1 and ev_obj["predicted_class"] == "DDoS"
+        assert "ts_iso" in ev_obj and ("+" in ev_obj["ts_iso"] or "Z" in ev_obj["ts_iso"] or "-" in ev_obj["ts_iso"][19:])
         assert len(alert_lines) == 1 and "crossflow_dns_amp=50/5s" in alert_lines[0]
         assert len(benign_lines) == 2 and len(json.loads(benign_lines[0])["features"]) == config.TARGET_NUM_FEATURES
-    print("[PASS] AnalysisLogger (daily JSONL, alerts.log, benign vector cap)")
+    print("[PASS] AnalysisLogger (daily JSONL + ts_iso timezone, alerts.log, benign vector cap)")
 
 
 def test_dashboard_runtime_binding():
@@ -276,7 +296,9 @@ def test_dashboard_runtime_binding():
 
 def test_firewall_policies_and_vps_safeguards():
     lan_nets = detect_local_lan_subnets()
-    assert {"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16"}.issubset(lan_nets)
+    assert "169.254.0.0/16" in lan_nets
+    # Must NOT blindly inject unrelated /8 or /16 RFC1918 blanket blocks (v2 Fix #4)
+    assert "10.0.0.0/8" not in lan_nets and "192.168.0.0/16" not in lan_nets
 
     with tempfile.TemporaryDirectory() as tmpdir:
         db = FirewallDatabase(Path(tmpdir) / "test.db")
@@ -318,14 +340,31 @@ def test_firewall_policies_and_vps_safeguards():
         finally:
             fw.shutdown()
 
-        fw_safe = FirewallController(db, dry_run=True, max_ttl_override=2)
+        fw_safe = FirewallController(db, dry_run=True, max_ttl_override=2, ttl_escalation=False)
         try:
             r_cap = fw_safe.apply_policy("203.0.113.99", "DDoS", 0.99)
             assert r_cap["blocked"] and r_cap["action"] == "TEMP_DROP" and r_cap["ttl_seconds"] == 2
+            assert fw_safe.is_actively_blocked("203.0.113.99") is True
+            # v2 Fix #1: Immediate re-block while TEMP_DROP is active must return already_blocked=True
+            r_dup = fw_safe.apply_policy("203.0.113.99", "BruteForce", 0.99)
+            assert r_dup["blocked"] and r_dup["already_blocked"] is True
         finally:
             fw_safe.shutdown(cleanup_rules=True)
 
-        print("[PASS] Firewall policies, CIDR whitelist, custom threshold, DB resync, TTL & cleanup")
+        # v2 Fix #6: Progressive TTL escalation (120s -> 120s -> 600s -> 3600s)
+        fw_esc = FirewallController(db, dry_run=True, max_ttl_override=120, ttl_escalation=True, escalated_max_ttl=3600)
+        try:
+            ttls = []
+            for _ in range(4):
+                r = fw_esc.apply_policy("203.0.113.150", "DDoS", 0.99)
+                ttls.append(r["ttl_seconds"])
+                fw_esc.unblock_ip("203.0.113.150", reason="TTL_EXPIRED")
+            assert ttls == [120, 120, 600, 3600], f"Expected [120, 120, 600, 3600], got {ttls}"
+            assert fw_esc.is_actively_blocked("203.0.113.150") is False
+        finally:
+            fw_esc.shutdown(cleanup_rules=True)
+
+        print("[PASS] Firewall policies, CIDR whitelist, dedup active check, TTL escalation, DB resync & cleanup")
 
 
 if __name__ == "__main__":
