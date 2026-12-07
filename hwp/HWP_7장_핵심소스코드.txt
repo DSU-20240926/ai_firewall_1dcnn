@@ -1,0 +1,137 @@
+========================================================================
+[1] 핵심 1D-CNN 다중 공격 분류 모델 정의 (src/model.py)
+========================================================================
+import torch
+import torch.nn as nn
+
+class Traffic1DCNN(nn.Module):
+    """
+    경량 3단계 1D-CNN 다중 공격 분류 모델 (파라미터 126,503개, ONNX 0.486 MB)
+    입력:  (N, 1, 52)  - signed_log1p + StandardScaler 정규화된 52개 플로우 피처
+    출력:  (N, 7)      - 7개 클래스 (BENIGN, DoS, DDoS, PortScan, BruteForce, WebAttack, Botnet)
+    """
+    def __init__(self, num_features: int = 52, num_classes: int = 7):
+        super().__init__()
+        pooled_len = num_features // 4  # 52 -> 26 -> 13 (위치 정보 보존)
+
+        self.stage1 = nn.Sequential(
+            nn.Conv1d(1, 32, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm1d(32),
+            nn.ReLU(inplace=True),
+            nn.MaxPool1d(kernel_size=2, stride=2),
+        )
+        self.stage2 = nn.Sequential(
+            nn.Conv1d(32, 64, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm1d(64),
+            nn.ReLU(inplace=True),
+            nn.MaxPool1d(kernel_size=2, stride=2),
+        )
+        self.stage3 = nn.Sequential(
+            nn.Conv1d(64, 64, kernel_size=3, padding=1, bias=False),
+            nn.BatchNorm1d(64),
+            nn.ReLU(inplace=True),
+        )
+        self.classifier = nn.Sequential(
+            nn.Flatten(),
+            nn.Linear(64 * pooled_len, 128, bias=False),
+            nn.BatchNorm1d(128),
+            nn.ReLU(inplace=True),
+            nn.Dropout(0.15),
+            nn.Linear(128, num_classes),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if x.dim() == 2:
+            x = x.unsqueeze(1)
+        x = self.stage1(x)
+        x = self.stage2(x)
+        x = self.stage3(x)
+        return self.classifier(x)
+
+
+========================================================================
+[2] 5단계 데이터 전처리 및 왜도 안정화 (src/preprocess.py, src/train.py 발췌)
+========================================================================
+import numpy as np
+from sklearn.model_selection import train_test_split
+from sklearn.preprocessing import StandardScaler
+
+def signed_log1p(arr: np.ndarray) -> np.ndarray:
+    """극단적 왜도(Heavy-tail)를 갖는 Flow Bytes/s, IAT 피처 안정화 변환"""
+    return np.sign(arr) * np.log1p(np.abs(arr))
+
+# 1) NaN/Inf 제거 및 완전 중복 행 제거로 데이터 누수 차단 (2,830,743 -> 2,497,944건)
+# 2) 분산 0 컬럼 8개 + 다중공선성 중복 컬럼 18개 제거 -> 핵심 52개 피처 선정
+# 3) Stratified Split: Train 70% (1,748,560) / Val 15% (374,692) / Test 15% (374,692)
+X_train, X_temp, y_train, y_temp = train_test_split(
+    X, y, test_size=0.30, stratify=y, random_state=42
+)
+X_val, X_test, y_val, y_test = train_test_split(
+    X_temp, y_temp, test_size=0.50, stratify=y_temp, random_state=42
+)
+
+# 4) Train셋 기준 signed_log1p + StandardScaler 학습 및 적용 (데이터 누수 방지)
+log_scaler = StandardScaler()
+X_train_log = log_scaler.fit_transform(signed_log1p(X_train)).astype(np.float32)
+X_val_log   = log_scaler.transform(signed_log1p(X_val)).astype(np.float32)
+X_test_log  = log_scaler.transform(signed_log1p(X_test)).astype(np.float32)
+
+
+========================================================================
+[3] 정책 기반 자동 차단 방화벽 제어 모듈 (src/firewall_controller.py 발췌)
+========================================================================
+import ipaddress, subprocess, threading, time
+
+class FirewallController:
+    """공격 유형별 차등 정책(PortScan 일시 TTL / 고위험 영구차단) + iptables 제어"""
+    @staticmethod
+    def _validate_ip(ip: str) -> str:
+        # IPv4/IPv6 엄격 검증으로 커맨드 인젝션 원천 차단
+        return str(ipaddress.ip_address(ip.strip()))
+
+    def _run_iptables(self, args: list[str]) -> tuple[bool, str]:
+        cmd = ["iptables"] + args
+        if self.dry_run:
+            return True, f"[SIMULATED] {' '.join(cmd)}"
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=3, check=False)
+        return (res.returncode == 0), " ".join(cmd)
+
+    def apply_policy(self, src_ip: str, attack_type: str, confidence: float) -> dict:
+        policy_cfg = config.FIREWALL_POLICIES[attack_type]
+        action, ttl = policy_cfg["action"], policy_cfg["ttl_seconds"]
+
+        # Softmax 확신도 0.85 미만이면 차단 대신 모니터링 로그만 기록
+        if action == "ALLOW" or confidence < config.CONFIDENCE_THRESHOLD:
+            return {"blocked": False, "action": "ALLOW" if attack_type == "BENIGN" else "MONITOR_LOW_CONF"}
+
+        clean_ip = self._validate_ip(src_ip)
+        if clean_ip in self.whitelist:
+            return {"blocked": False, "action": "WHITELISTED"}
+
+        # 리눅스 커널 Netfilter DROP 규칙 즉시 삽입
+        ok, cmd_log = self._run_iptables(["-I", "INPUT", "-s", clean_ip, "-j", "DROP"])
+        expires_epoch = (time.time() + ttl) if (action == "TEMP_DROP" and ttl) else None
+        self._active_blocks[clean_ip] = {"policy": action, "expires_at": expires_epoch}
+        self.db.upsert_block(clean_ip, attack_type, confidence, action, ttl, cmd_log)
+        return {"blocked": ok, "action": action, "cmd": cmd_log}
+
+
+========================================================================
+[4] ONNX 실시간 추론 및 IPS 탐지 데몬 핵심 루프 (src/daemon.py 발췌)
+========================================================================
+import numpy as np
+import onnxruntime as ort
+
+class InferenceEngine:
+    def __init__(self, onnx_path, scaler):
+        self.scaler = scaler
+        self.ort_sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+
+    def predict_single(self, raw_vec: np.ndarray) -> tuple[str, float]:
+        vec = np.sign(raw_vec.reshape(1, -1)) * np.log1p(np.abs(raw_vec.reshape(1, -1)))
+        x = np.clip(self.scaler.transform(vec).astype(np.float32), -50.0, 50.0).reshape(1, 1, -1)
+        logits = self.ort_sess.run(None, {"flow_features": x})[0][0]
+        probs = np.exp(logits - np.max(logits))
+        probs /= np.sum(probs)
+        cls_idx = int(np.argmax(probs))
+        return config.IDX_TO_CLASS[cls_idx], float(probs[cls_idx])
